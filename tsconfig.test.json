@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "ignoreDeprecations": "6.0",
+    "esModuleInterop": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "outDir": ".test-dist",
+    "rootDir": "."
+  },
+  "include": [
+    "src/types/**/*.ts",
+    "src/services/globalisation/**/*.ts",
+    "src/services/finance/**/*.ts",
+    "src/services/statements/**/*.ts",
+    "src/services/ai/**/*.ts",
+    "tests/**/*.ts"
+  ]
+}

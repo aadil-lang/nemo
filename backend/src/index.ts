@@ -15,9 +15,11 @@ async function main() {
   const env = parseBackendEnv(process.env);
   const pool = createPgPool(env);
 
-  // Verify database connectivity and ensure LangGraph checkpoint schema is ready
-  await checkDatabaseHealth(pool);
-  const checkpointer = await createLangGraphCheckpointer(pool);
+  // Start initializing LangGraph checkpointer asynchronously so the HTTP port
+  // binds immediately for Render's port scanner.
+  const checkpointerPromise = checkDatabaseHealth(pool).then(() =>
+    createLangGraphCheckpointer(pool),
+  );
 
   const jwtVerifier = createSupabaseJwtVerifier({
     supabaseUrl: env.supabaseUrl,
@@ -37,6 +39,7 @@ async function main() {
         : createGeminiOnboardingAdapter({ apiKey: env.geminiApiKey, model: env.geminiModel, timeoutMs: env.geminiTimeoutMs });
       const threadId = resolveUserScopedThreadId(auth.userId, request.threadId);
       const scopedRequest = { ...request, threadId };
+      const checkpointer = await checkpointerPromise;
       const graph = buildConversationGraph({ ...deps, onboarding: onboardingProvider }, checkpointer);
       const config = { configurable: { thread_id: threadId } };
       let result;

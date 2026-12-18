@@ -2,6 +2,7 @@ import * as Haptics from 'expo-haptics';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Platform,
   Pressable,
   StyleProp,
@@ -80,7 +81,20 @@ export function PrimaryButton({
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
   style?: StyleProp<ViewStyle>;
 }) {
-  const { theme } = useTheme();
+  const { theme, reducedMotion } = useTheme();
+  const scaleAnim = useRef(new Animated.Value(1)).current;
+
+  const animatePress = (toValue: number) => {
+    if (reducedMotion || disabled || loading) {
+      scaleAnim.setValue(1);
+      return;
+    }
+    Animated.timing(scaleAnim, {
+      toValue,
+      duration: theme.motion.fast,
+      useNativeDriver: true,
+    }).start();
+  };
 
   const bg =
     variant === 'primary'
@@ -106,33 +120,126 @@ export function PrimaryButton({
         : 'transparent';
 
   return (
+    <Animated.View style={[{ transform: [{ scale: scaleAnim }] }, style]}>
+      <Pressable
+        onPressIn={() => animatePress(theme.motion.pressScale)}
+        onPressOut={() => animatePress(1)}
+        onPress={() => {
+          if (!disabled && !loading) {
+            triggerCalmHaptic('light');
+            onPress();
+          }
+        }}
+        disabled={disabled || loading}
+        accessibilityRole="button"
+        accessibilityLabel={title}
+        accessibilityState={{ disabled: Boolean(disabled || loading) }}
+        style={({ pressed }) => [
+          styles.button,
+          {
+            backgroundColor: bg,
+            borderColor,
+            borderWidth: variant === 'ghost' || variant === 'danger' ? 1 : 0,
+            borderRadius: theme.radius.button,
+            opacity: disabled ? 0.45 : pressed ? 0.9 : 1,
+          },
+        ]}
+      >
+        {loading ? (
+          <ActivityIndicator color={fg} size="small" />
+        ) : (
+          <Text style={[styles.buttonText, { color: fg }]}>{title}</Text>
+        )}
+      </Pressable>
+    </Animated.View>
+  );
+}
+
+export function TertiaryButton({
+  title,
+  onPress,
+  disabled,
+  accessibilityHint,
+  style,
+}: {
+  title: string;
+  onPress: () => void;
+  disabled?: boolean;
+  accessibilityHint?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const { theme } = useTheme();
+
+  return (
     <Pressable
       onPress={() => {
-        if (!disabled && !loading) {
+        if (!disabled) {
           triggerCalmHaptic('light');
           onPress();
         }
       }}
-      disabled={disabled || loading}
+      disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={title}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={{ disabled: Boolean(disabled) }}
+      hitSlop={6}
       style={({ pressed }) => [
-        styles.button,
+        styles.tertiaryButton,
+        { opacity: disabled ? 0.45 : pressed ? 0.65 : 1 },
+        style,
+      ]}
+    >
+      <Text style={[theme.typography.bodyMedium, { color: theme.colors.primary }]}>{title}</Text>
+    </Pressable>
+  );
+}
+
+export function SelectableChip({
+  label,
+  selected,
+  onPress,
+  accessibilityLabel,
+  disabled,
+  style,
+}: {
+  label: string;
+  selected: boolean;
+  onPress: () => void;
+  accessibilityLabel?: string;
+  disabled?: boolean;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const { theme } = useTheme();
+
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ selected, disabled: Boolean(disabled) }}
+      hitSlop={4}
+      style={({ pressed }) => [
+        styles.chip,
         {
-          backgroundColor: bg,
-          borderColor,
-          borderWidth: variant === 'ghost' || variant === 'danger' ? 1 : 0,
-          borderRadius: theme.radius.button,
-          opacity: disabled ? 0.45 : pressed ? 0.86 : 1,
+          minHeight: theme.interaction.minTarget,
+          paddingHorizontal: 12,
+          backgroundColor: selected ? theme.colors.primaryTint : theme.colors.background,
+          borderColor: selected ? theme.colors.primary : theme.colors.border,
+          opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
         },
         style,
       ]}
     >
-      {loading ? (
-        <ActivityIndicator color={fg} size="small" />
-      ) : (
-        <Text style={[styles.buttonText, { color: fg }]}>{title}</Text>
-      )}
+      <Text
+        style={[
+          theme.typography.caption,
+          { color: selected ? theme.colors.primary : theme.colors.textSecondary, fontWeight: selected ? '700' : '400' },
+        ]}
+      >
+        {label}
+      </Text>
     </Pressable>
   );
 }
@@ -167,6 +274,59 @@ export function ProvenanceBadge({ provenance }: { provenance: DataProvenance }) 
   return (
     <View style={[styles.badge, { backgroundColor: bg, borderColor: theme.colors.border }]}>
       <Text style={[styles.badgeText, { color: fg }]}>{cfg.label}</Text>
+    </View>
+  );
+}
+
+export function AnimatedProgressBar({
+  pct,
+  color,
+  trackColor,
+  height = 8,
+}: {
+  pct: number;
+  color: string;
+  trackColor?: string;
+  height?: number;
+}) {
+  const { theme, reducedMotion } = useTheme();
+  const safePct = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+  const widthAnim = useRef(new Animated.Value(safePct)).current;
+
+  useEffect(() => {
+    if (reducedMotion) {
+      widthAnim.setValue(safePct);
+      return;
+    }
+    Animated.timing(widthAnim, {
+      toValue: safePct,
+      duration: theme.motion.normal,
+      useNativeDriver: false,
+    }).start();
+  }, [safePct, reducedMotion, widthAnim, theme.motion.normal]);
+
+  const widthInterpolated = widthAnim.interpolate({
+    inputRange: [0, 100],
+    outputRange: ['0%', '100%'],
+  });
+
+  return (
+    <View
+      style={{
+        height,
+        borderRadius: height / 2,
+        backgroundColor: trackColor ?? theme.colors.trackBg,
+        overflow: 'hidden',
+      }}
+    >
+      <Animated.View
+        style={{
+          height: '100%',
+          width: widthInterpolated,
+          backgroundColor: color,
+          borderRadius: height / 2,
+        }}
+      />
     </View>
   );
 }
@@ -283,6 +443,20 @@ const styles = StyleSheet.create({
     minHeight: 46,
     paddingHorizontal: 18,
     paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tertiaryButton: {
+    minHeight: 44,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  chip: {
+    minHeight: 44,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },

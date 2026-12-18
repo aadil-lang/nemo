@@ -301,9 +301,20 @@ export async function orchestrateNemoReply(params: {
     }
 
     const isTight = available.availableToSpend <= 0;
+    const cashLine =
+      available.actualVerifiedBalance !== null
+        ? `Currently available verified cash across your accounts is ${formatMoney(available.currentlyAvailableCash, currency, locale)} (actual balance: ${formatMoney(available.actualVerifiedBalance, currency, locale)}). `
+        : 'You do not have a verified account balance added yet, so I cannot confirm currently available cash on hand. ';
+    const expectedNote =
+      available.unreceivedExpectedIncome > 0
+        ? `Note: this projection includes ${formatMoney(available.unreceivedExpectedIncome, currency, locale)} in expected income not yet received (recorded income so far: ${formatMoney(available.recordedMonthlyIncome, currency, locale)}). `
+        : '';
+
     return {
       replyText:
-        `For ${period.label}, your ${available.provenance} Available-to-Spend is ${formatMoney(available.availableToSpend, currency, locale)}. ` +
+        `For ${period.label}: ${cashLine}` +
+        `Your ${available.provenance} projected Available-to-Spend allowance is ${formatMoney(available.availableToSpend, currency, locale)}. ` +
+        expectedNote +
         `This starts from ${formatMoney(Math.max(available.expectedMonthlyIncome, available.recordedMonthlyIncome), currency, locale)} monthly income, subtracts ${formatMoney(available.recordedMonthlyExpenses, currency, locale)} in recorded expenses, ${formatMoney(available.plannedCategoryBudgetsRemaining, currency, locale)} reserved in open category budgets, ${formatMoney(available.monthlySavingsCommitment, currency, locale)} savings target, and ${formatMoney(available.monthlyDebtObligation, currency, locale)} debt obligations.`,
       nemoState: isTight ? 'concerned' : 'happy',
       followUpSuggestions: [
@@ -312,6 +323,16 @@ export async function orchestrateNemoReply(params: {
         'How are my savings goals doing?',
       ],
       groundedFacts: [
+        ...(available.actualVerifiedBalance !== null
+          ? [
+              {
+                label: 'Currently Available Cash',
+                value: formatMoney(available.currentlyAvailableCash, currency, locale),
+                provenance: (snapshot.accounts.find((a) => a.accountType !== 'credit_card')?.provenance ??
+                  'user_entered') as DataProvenance,
+              },
+            ]
+          : []),
         {
           label: 'Available-to-Spend',
           value: formatMoney(available.availableToSpend, currency, locale),
@@ -322,15 +343,6 @@ export async function orchestrateNemoReply(params: {
           value: formatMoney(available.recordedMonthlyExpenses, currency, locale),
           provenance: 'calculated',
         },
-        ...(available.actualVerifiedBalance !== null
-          ? [
-              {
-                label: 'Actual Bank Balance',
-                value: formatMoney(available.actualVerifiedBalance, currency, locale),
-                provenance: 'user_entered' as DataProvenance,
-              },
-            ]
-          : []),
       ],
     };
   }
@@ -410,12 +422,18 @@ export async function orchestrateNemoReply(params: {
   }
 
   // 5. Calm Intelligence Default Summary
+  const snapshotCash =
+    available.actualVerifiedBalance !== null
+      ? `verified cash ${formatMoney(available.currentlyAvailableCash, currency, locale)}, `
+      : 'no verified account balance yet, ';
+
   return {
     replyText:
       `Here is your calm snapshot for ${period.label}: ` +
-      `Income expected ${formatMoney(available.expectedMonthlyIncome, currency, locale)}, ` +
+      `${snapshotCash}` +
+      `recorded income ${formatMoney(available.recordedMonthlyIncome, currency, locale)} (expected ${formatMoney(available.expectedMonthlyIncome, currency, locale)}), ` +
       `expenses recorded ${formatMoney(available.recordedMonthlyExpenses, currency, locale)}, ` +
-      `and ${available.provenance} Available-to-Spend is ${formatMoney(available.availableToSpend, currency, locale)}. ` +
+      `and ${available.provenance} projected Available-to-Spend is ${formatMoney(available.availableToSpend, currency, locale)}. ` +
       `Ask me to check a budget, explain a formula, or log an expense (I will always ask before saving).`,
     nemoState: 'idle',
     followUpSuggestions: [
@@ -424,6 +442,16 @@ export async function orchestrateNemoReply(params: {
       'Add ₹450 expense for groceries',
     ],
     groundedFacts: [
+      ...(available.actualVerifiedBalance !== null
+        ? [
+            {
+              label: 'Currently Available Cash',
+              value: formatMoney(available.currentlyAvailableCash, currency, locale),
+              provenance: (snapshot.accounts.find((a) => a.accountType !== 'credit_card')?.provenance ??
+                'user_entered') as DataProvenance,
+            },
+          ]
+        : []),
       {
         label: 'Available-to-Spend',
         value: formatMoney(available.availableToSpend, currency, locale),

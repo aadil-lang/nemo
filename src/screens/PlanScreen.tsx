@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Animated,
   Modal,
   Pressable,
   ScrollView,
@@ -8,7 +9,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { BudgetRingChart } from '../components/BudgetRingChart';
+import { CategoryIconBadge } from '../components/CategoryIconBadge';
 import {
+  AnimatedProgressBar,
   Card,
   PrimaryButton,
   ProvenanceBadge,
@@ -16,7 +20,12 @@ import {
   triggerCalmHaptic,
 } from '../components/DesignPrimitives';
 import { NemoCharacter } from '../components/NemoCharacter';
-import { computeSavingsGoalProgress } from '../services/finance/financeEngine';
+import { selectPlanNemoState } from '../services/character/nemoCharacterMotion';
+import { SegmentedControl, SegmentedOption } from '../components/SegmentedControl';
+import {
+  computeSavingsGoalProgress,
+  getOverallBudgetSummary,
+} from '../services/finance/financeEngine';
 import {
   COUNTRIES,
   formatLocalDate,
@@ -26,6 +35,14 @@ import {
 import { useNemoStore } from '../store/NemoStoreContext';
 import { useTheme } from '../theme/ThemeContext';
 import { IncomeFrequency, IncomeSource } from '../types/domain';
+
+export type PlanSectionKey = 'budgets' | 'goals' | 'accounts';
+
+export const PLAN_SECTIONS: Array<SegmentedOption<PlanSectionKey>> = [
+  { key: 'budgets', label: 'Budgets' },
+  { key: 'goals', label: 'Goals' },
+  { key: 'accounts', label: 'Accounts' },
+];
 
 const FREQUENCIES: IncomeFrequency[] = [
   'monthly',
@@ -37,9 +54,10 @@ const FREQUENCIES: IncomeFrequency[] = [
 ];
 
 export function PlanScreen() {
-  const { theme } = useTheme();
+  const { theme, reducedMotion } = useTheme();
   const {
     workspace,
+    availableToSpend,
     budgetStatuses,
     currentPeriodLabel,
     addIncomeSource,
@@ -53,6 +71,22 @@ export function PlanScreen() {
     addBankAccount,
     deleteBankAccount,
   } = useNemoStore();
+
+  const [section, setSection] = useState<PlanSectionKey>('budgets');
+  const sectionFade = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    if (reducedMotion) {
+      sectionFade.setValue(1);
+      return;
+    }
+    sectionFade.setValue(0.84);
+    Animated.timing(sectionFade, {
+      toValue: 1,
+      duration: theme.motion.fast,
+      useNativeDriver: true,
+    }).start();
+  }, [section, reducedMotion, sectionFade, theme.motion.fast]);
 
   const [celebrationMsg, setCelebrationMsg] = useState<string | null>(null);
 
@@ -88,6 +122,10 @@ export function PlanScreen() {
 
   const { profile, incomeSources, savingsGoals, accounts } = workspace;
   const countryCfg = COUNTRIES[profile.country];
+  const overallBudget = getOverallBudgetSummary(budgetStatuses);
+  const categoryBudgets = budgetStatuses.filter(
+    (b) => b.budget.category.trim().toLowerCase() !== 'overall',
+  );
 
   const openNewIncome = () => {
     setEditingIncome(null);
@@ -115,23 +153,27 @@ export function PlanScreen() {
       setFormErr('Enter a name and positive income amount.');
       return;
     }
-    if (editingIncome) {
-      await updateIncomeSource(editingIncome.id, {
-        name: incName.trim(),
-        amount: amt,
-        frequency: incFreq,
-        category: incCat,
-      });
-    } else {
-      await addIncomeSource({
-        name: incName.trim(),
-        amount: amt,
-        frequency: incFreq,
-        category: incCat,
-      });
+    try {
+      if (editingIncome) {
+        await updateIncomeSource(editingIncome.id, {
+          name: incName.trim(),
+          amount: amt,
+          frequency: incFreq,
+          category: incCat,
+        });
+      } else {
+        await addIncomeSource({
+          name: incName.trim(),
+          amount: amt,
+          frequency: incFreq,
+          category: incCat,
+        });
+      }
+      triggerCalmHaptic('success');
+      setIncomeModal(false);
+    } catch (err) {
+      setFormErr(err instanceof Error ? err.message : 'Unable to save income source.');
     }
-    triggerCalmHaptic('success');
-    setIncomeModal(false);
   };
 
   const handleSaveBudget = async () => {
@@ -140,9 +182,13 @@ export function PlanScreen() {
       setFormErr('Enter a monthly budget limit greater than zero.');
       return;
     }
-    await upsertBudget({ category: budCat, monthlyLimit: lim });
-    triggerCalmHaptic('success');
-    setBudgetModal(false);
+    try {
+      await upsertBudget({ category: budCat, monthlyLimit: lim });
+      triggerCalmHaptic('success');
+      setBudgetModal(false);
+    } catch (err) {
+      setFormErr(err instanceof Error ? err.message : 'Unable to save budget.');
+    }
   };
 
   const handleSaveGoal = async () => {
@@ -152,17 +198,21 @@ export function PlanScreen() {
       setFormErr('Enter a goal title and positive target amount.');
       return;
     }
-    const res = await addSavingsGoal({
-      title: goalTitle.trim(),
-      targetAmount: target,
-      currentAmount: Number.isFinite(current) && current >= 0 ? current : 0,
-      targetDate: goalDate.trim() || '2027-06-30',
-    });
-    if (res.achievedMilestone) {
-      setCelebrationMsg(`Milestone celebrated! "${goalTitle.trim()}" is already at target.`);
+    try {
+      const res = await addSavingsGoal({
+        title: goalTitle.trim(),
+        targetAmount: target,
+        currentAmount: Number.isFinite(current) && current >= 0 ? current : 0,
+        targetDate: goalDate.trim() || '2027-06-30',
+      });
+      if (res.achievedMilestone) {
+        setCelebrationMsg(`Milestone celebrated! "${goalTitle.trim()}" is already at target.`);
+      }
+      triggerCalmHaptic('success');
+      setGoalModal(false);
+    } catch (err) {
+      setFormErr(err instanceof Error ? err.message : 'Unable to create savings goal.');
     }
-    triggerCalmHaptic('success');
-    setGoalModal(false);
   };
 
   const handleContribute = async () => {
@@ -171,13 +221,17 @@ export function PlanScreen() {
       setFormErr('Enter a positive contribution amount.');
       return;
     }
-    const res = await contributeToGoal(contribGoalId, amt);
-    if (res.achievedMilestone) {
-      setCelebrationMsg('Savings milestone reached! Nemo is celebrating your progress.');
+    try {
+      const res = await contributeToGoal(contribGoalId, amt);
+      if (res.achievedMilestone) {
+        setCelebrationMsg('Savings milestone reached! Nemo is celebrating your progress.');
+      }
+      triggerCalmHaptic('success');
+      setContribGoalId(null);
+      setContribAmount('');
+    } catch (err) {
+      setFormErr(err instanceof Error ? err.message : 'Unable to update savings goal.');
     }
-    triggerCalmHaptic('success');
-    setContribGoalId(null);
-    setContribAmount('');
   };
 
   const handleSaveAccount = async () => {
@@ -186,16 +240,20 @@ export function PlanScreen() {
       setFormErr('Enter an account name and valid current balance.');
       return;
     }
-    await addBankAccount({
-      name: accName.trim(),
-      institution: accInstitution.trim() || 'Bank',
-      accountType: 'savings',
-      currency: profile.currency,
-      actualBalance: bal,
-      provenance: 'user_entered',
-    });
-    triggerCalmHaptic('success');
-    setAccountModal(false);
+    try {
+      await addBankAccount({
+        name: accName.trim(),
+        institution: accInstitution.trim() || 'Bank',
+        accountType: 'savings',
+        currency: profile.currency,
+        actualBalance: bal,
+        provenance: 'user_entered',
+      });
+      triggerCalmHaptic('success');
+      setAccountModal(false);
+    } catch (err) {
+      setFormErr(err instanceof Error ? err.message : 'Unable to save account.');
+    }
   };
 
   return (
@@ -211,7 +269,10 @@ export function PlanScreen() {
           </Text>
         </View>
         <NemoCharacter
-          state={celebrationMsg ? 'celebrating' : 'idle'}
+          state={selectPlanNemoState({
+            hasGoalMilestoneCelebration: Boolean(celebrationMsg),
+            hasOverBudget: budgetStatuses.some((b) => b.status === 'over_budget'),
+          })}
           presentation="compact"
         />
       </View>
@@ -226,239 +287,302 @@ export function PlanScreen() {
         />
       ) : null}
 
-      {/* Budgets Section */}
-      <Card style={{ gap: 10 }}>
-        <View style={styles.headerRow}>
-          <Text style={theme.typography.h3}>Budgets</Text>
-          <PrimaryButton
-            title="+ Budget"
-            variant="secondary"
-            style={styles.miniBtn}
-            onPress={() => {
-              setBudCat('overall');
-              setBudLimit('');
-              setFormErr(null);
-              setBudgetModal(true);
-            }}
-          />
-        </View>
-        {budgetStatuses.length === 0 ? (
-          <Text style={theme.typography.caption}>
-            No monthly or category budgets yet. Add one to enable calm spending warnings.
-          </Text>
-        ) : (
-          budgetStatuses.map((b) => {
-            const tone =
-              b.status === 'over_budget'
-                ? 'coral'
-                : b.status === 'attention'
-                  ? 'amber'
-                  : 'mint';
-            const barColor =
-              b.status === 'over_budget'
-                ? theme.colors.negativeAccent
-                : b.status === 'attention'
-                  ? theme.colors.attentionAccent
-                  : theme.colors.primary;
-            return (
-              <Card key={b.budget.id} tone={tone} style={{ gap: 6, padding: 12 }}>
-                <View style={styles.headerRow}>
-                  <Text style={theme.typography.bodyMedium}>
-                    {b.budget.category === 'overall' ? 'Overall Monthly Budget' : b.budget.category}
-                  </Text>
-                  <Text style={[theme.typography.caption, theme.typography.numeric]}>
-                    {b.utilizationPct}% used
-                  </Text>
-                </View>
-                <View style={[styles.barTrack, { backgroundColor: theme.colors.surface }]}>
-                  <View
-                    style={[
-                      styles.barFill,
-                      { width: `${Math.min(100, b.utilizationPct)}%`, backgroundColor: barColor },
-                    ]}
-                  />
-                </View>
-                <View style={styles.headerRow}>
-                  <Text style={[theme.typography.caption, theme.typography.numeric]}>
-                    Spent {formatMoney(b.spent, profile.currency, profile.locale)} ·{' '}
-                    {b.remaining >= 0
-                      ? `${formatMoney(b.remaining, profile.currency, profile.locale)} left`
-                      : `${formatMoney(Math.abs(b.remaining), profile.currency, profile.locale)} over`}
-                  </Text>
-                  <Pressable onPress={() => deleteBudget(b.budget.id)}>
-                    <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
-                      Remove
-                    </Text>
-                  </Pressable>
-                </View>
-              </Card>
-            );
-          })
-        )}
-      </Card>
+      <SegmentedControl
+        options={PLAN_SECTIONS}
+        value={section}
+        onChange={setSection}
+        accessibilityLabel="Plan section"
+      />
 
-      {/* Savings Goals Section */}
-      <Card style={{ gap: 10 }}>
-        <View style={styles.headerRow}>
-          <Text style={theme.typography.h3}>Savings Goals</Text>
-          <PrimaryButton
-            title="+ Goal"
-            variant="secondary"
-            style={styles.miniBtn}
-            onPress={() => {
-              setGoalTitle('');
-              setGoalTarget('');
-              setGoalCurrent('0');
-              setFormErr(null);
-              setGoalModal(true);
-            }}
-          />
-        </View>
-        {savingsGoals.length === 0 ? (
-          <Text style={theme.typography.caption}>
-            No savings goals yet. Set a target amount and date to track steady progress.
-          </Text>
-        ) : (
-          savingsGoals.map((goal) => {
-            const p = computeSavingsGoalProgress(goal);
-            return (
-              <Card
-                key={goal.id}
-                tone={p.isAchieved ? 'mint' : 'elevated'}
-                style={{ gap: 6, padding: 12 }}
-              >
-                <View style={styles.headerRow}>
-                  <Text style={theme.typography.bodyMedium}>{goal.title}</Text>
-                  <Text style={[theme.typography.caption, theme.typography.numeric]}>
-                    {p.progressPct}%
-                  </Text>
-                </View>
-                <View style={[styles.barTrack, { backgroundColor: theme.colors.surface }]}>
-                  <View
-                    style={[
-                      styles.barFill,
-                      {
-                        width: `${Math.min(100, p.progressPct)}%`,
-                        backgroundColor: theme.colors.primary,
-                      },
-                    ]}
-                  />
-                </View>
-                <Text style={[theme.typography.caption, theme.typography.numeric]}>
-                  {formatMoney(goal.currentAmount, profile.currency, profile.locale)} of{' '}
-                  {formatMoney(goal.targetAmount, profile.currency, profile.locale)} · Target{' '}
-                  {formatLocalDate(goal.targetDate, profile.locale)}
-                </Text>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 4 }}>
-                  <Pressable
-                    onPress={() => {
-                      setContribGoalId(goal.id);
-                      setContribAmount('');
-                      setFormErr(null);
-                    }}
-                  >
-                    <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '700' }]}>
-                      + Add Savings
-                    </Text>
-                  </Pressable>
-                  <Pressable onPress={() => deleteSavingsGoal(goal.id)}>
-                    <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
-                      Delete
-                    </Text>
-                  </Pressable>
-                </View>
-              </Card>
-            );
-          })
-        )}
-      </Card>
+      <Animated.View style={{ opacity: sectionFade, gap: 14 }}>
+        {section === 'budgets' ? (
+          <>
+            <Card style={{ gap: 10 }}>
+              <View style={styles.headerRow}>
+                <Text style={theme.typography.h3}>Overall Monthly Budget</Text>
+                <PrimaryButton
+                  title={overallBudget ? 'Edit' : '+ Overall'}
+                  variant="secondary"
+                  style={styles.miniBtn}
+                  onPress={() => {
+                    setBudCat('overall');
+                    setBudLimit(
+                      overallBudget ? String(overallBudget.budget.monthlyLimit) : '',
+                    );
+                    setFormErr(null);
+                    setBudgetModal(true);
+                  }}
+                />
+              </View>
+              <BudgetRingChart
+                budgetStatus={overallBudget}
+                currency={profile.currency}
+                locale={profile.locale}
+                onSetupPress={() => {
+                  setBudCat('overall');
+                  setBudLimit('');
+                  setFormErr(null);
+                  setBudgetModal(true);
+                }}
+              />
+            </Card>
 
-      {/* Income Sources Section */}
-      <Card style={{ gap: 10 }}>
-        <View style={styles.headerRow}>
-          <Text style={theme.typography.h3}>Income Sources</Text>
-          <PrimaryButton
-            title="+ Income"
-            variant="secondary"
-            style={styles.miniBtn}
-            onPress={openNewIncome}
-          />
-        </View>
-        {incomeSources.length === 0 ? (
-          <Text style={theme.typography.caption}>
-            Add recurring or irregular income sources so Nemo can calculate Available-to-Spend.
-          </Text>
-        ) : (
-          incomeSources.map((src) => (
-            <View key={src.id} style={[styles.rowItem, { borderBottomColor: theme.colors.border }]}>
-              <View style={{ flex: 1 }}>
-                <Text style={theme.typography.bodyMedium}>{src.name}</Text>
+            <Card style={{ gap: 10 }}>
+              <View style={styles.headerRow}>
+                <Text style={theme.typography.h3}>Category Budgets</Text>
+                <PrimaryButton
+                  title="+ Budget"
+                  variant="secondary"
+                  style={styles.miniBtn}
+                  onPress={() => {
+                    setBudCat(countryCfg.expenseCategories[0]);
+                    setBudLimit('');
+                    setFormErr(null);
+                    setBudgetModal(true);
+                  }}
+                />
+              </View>
+              {categoryBudgets.length === 0 ? (
                 <Text style={theme.typography.caption}>
-                  {getFrequencyLabel(src.frequency, profile.country)} · {src.category}
+                  No category budgets yet. Add one to enable calm spending warnings.
                 </Text>
-              </View>
-              <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                <Text style={[theme.typography.bodyMedium, theme.typography.numeric]}>
-                  {formatMoney(src.amount, profile.currency, profile.locale)}
-                </Text>
-                <View style={{ flexDirection: 'row', gap: 12 }}>
-                  <Pressable onPress={() => openEditIncome(src)}>
-                    <Text style={[theme.typography.caption, { color: theme.colors.primary }]}>Edit</Text>
-                  </Pressable>
-                  <Pressable onPress={() => deleteIncomeSource(src.id)}>
-                    <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>Delete</Text>
-                  </Pressable>
-                </View>
-              </View>
-            </View>
-          ))
-        )}
-      </Card>
+              ) : (
+                categoryBudgets.map((b) => {
+                  const tone =
+                    b.status === 'over_budget'
+                      ? 'coral'
+                      : b.status === 'attention'
+                        ? 'amber'
+                        : 'mint';
+                  const barColor =
+                    b.status === 'over_budget'
+                      ? theme.colors.negativeAccent
+                      : b.status === 'attention'
+                        ? theme.colors.attentionAccent
+                        : theme.colors.primary;
+                  return (
+                    <Card key={b.budget.id} tone={tone} style={{ gap: 8, padding: 12 }}>
+                      <View style={styles.headerRow}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                          <CategoryIconBadge category={b.budget.category} kind="expense" />
+                          <Text style={theme.typography.bodyMedium}>{b.budget.category}</Text>
+                        </View>
+                        <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                          {b.utilizationPct}% used
+                        </Text>
+                      </View>
+                      <AnimatedProgressBar
+                        pct={b.utilizationPct}
+                        color={barColor}
+                        trackColor={theme.colors.surface}
+                      />
+                      <View style={styles.headerRow}>
+                        <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                          Spent {formatMoney(b.spent, profile.currency, profile.locale)} ·{' '}
+                          {b.remaining >= 0
+                            ? `${formatMoney(b.remaining, profile.currency, profile.locale)} left`
+                            : `${formatMoney(Math.abs(b.remaining), profile.currency, profile.locale)} over`}
+                        </Text>
+                        <View style={{ flexDirection: 'row', gap: 12 }}>
+                          <Pressable
+                            onPress={() => {
+                              setBudCat(b.budget.category);
+                              setBudLimit(String(b.budget.monthlyLimit));
+                              setFormErr(null);
+                              setBudgetModal(true);
+                            }}
+                          >
+                            <Text style={[theme.typography.caption, { color: theme.colors.primary }]}>
+                              Edit
+                            </Text>
+                          </Pressable>
+                          <Pressable onPress={() => deleteBudget(b.budget.id)}>
+                            <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
+                              Remove
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    </Card>
+                  );
+                })
+              )}
+            </Card>
+          </>
+        ) : null}
 
-      {/* Account Balances Section */}
-      <Card style={{ gap: 10 }}>
-        <View style={styles.headerRow}>
-          <View style={{ flex: 1 }}>
-            <Text style={theme.typography.h3}>Actual Account Balances</Text>
-            <Text style={theme.typography.caption}>
-              Kept distinct from monthly cashflow estimates
-            </Text>
-          </View>
-          <PrimaryButton
-            title="+ Account"
-            variant="ghost"
-            style={styles.miniBtn}
-            onPress={() => {
-              setAccName('');
-              setAccInstitution('');
-              setAccBalance('');
-              setFormErr(null);
-              setAccountModal(true);
-            }}
-          />
-        </View>
-        {accounts.length === 0 ? (
-          <Text style={theme.typography.caption}>No bank accounts recorded yet.</Text>
-        ) : (
-          accounts.map((acc) => (
-            <View key={acc.id} style={[styles.rowItem, { borderBottomColor: theme.colors.border }]}>
-              <View style={{ flex: 1 }}>
-                <Text style={theme.typography.bodyMedium}>{acc.name}</Text>
-                <Text style={theme.typography.caption}>{acc.institution}</Text>
-                <ProvenanceBadge provenance={acc.provenance} />
-              </View>
-              <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                <Text style={[theme.typography.bodyMedium, theme.typography.numeric]}>
-                  {formatMoney(acc.actualBalance, profile.currency, profile.locale)}
-                </Text>
-                <Pressable onPress={() => deleteBankAccount(acc.id)}>
-                  <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>Remove</Text>
-                </Pressable>
-              </View>
+        {section === 'goals' ? (
+          <Card style={{ gap: 10 }}>
+            <View style={styles.headerRow}>
+              <Text style={theme.typography.h3}>Savings Goals</Text>
+              <PrimaryButton
+                title="+ Goal"
+                variant="secondary"
+                style={styles.miniBtn}
+                onPress={() => {
+                  setGoalTitle('');
+                  setGoalTarget('');
+                  setGoalCurrent('0');
+                  setFormErr(null);
+                  setGoalModal(true);
+                }}
+              />
             </View>
-          ))
-        )}
-      </Card>
+            {savingsGoals.length === 0 ? (
+              <Text style={theme.typography.caption}>
+                No savings goals yet. Set a target amount and date to track steady progress.
+              </Text>
+            ) : (
+              savingsGoals.map((goal) => {
+                const p = computeSavingsGoalProgress(goal);
+                return (
+                  <Card
+                    key={goal.id}
+                    tone={p.isAchieved ? 'mint' : 'elevated'}
+                    style={{ gap: 8, padding: 12 }}
+                  >
+                    <View style={styles.headerRow}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                        <CategoryIconBadge category="Savings" nature="savings_contribution" />
+                        <Text style={theme.typography.bodyMedium}>{goal.title}</Text>
+                      </View>
+                      <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                        {p.progressPct}%
+                      </Text>
+                    </View>
+                    <AnimatedProgressBar
+                      pct={p.progressPct}
+                      color={theme.colors.primary}
+                      trackColor={theme.colors.surface}
+                    />
+                    <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                      {formatMoney(goal.currentAmount, profile.currency, profile.locale)} of{' '}
+                      {formatMoney(goal.targetAmount, profile.currency, profile.locale)} · Target{' '}
+                      {formatLocalDate(goal.targetDate, profile.locale)}
+                    </Text>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 }}>
+                      <Pressable
+                        onPress={() => {
+                          setContribGoalId(goal.id);
+                          setContribAmount('');
+                          setFormErr(null);
+                        }}
+                      >
+                        <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '700' }]}>
+                          + Add Savings
+                        </Text>
+                      </Pressable>
+                      <Pressable onPress={() => deleteSavingsGoal(goal.id)}>
+                        <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
+                          Delete
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </Card>
+                );
+              })
+            )}
+          </Card>
+        ) : null}
+
+        {section === 'accounts' ? (
+          <>
+            <Card style={{ gap: 10 }}>
+              <View style={styles.headerRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={theme.typography.h3}>Actual Account Balances</Text>
+                  <Text style={theme.typography.caption}>
+                    Kept distinct from monthly cashflow estimates
+                  </Text>
+                </View>
+                <PrimaryButton
+                  title="+ Account"
+                  variant="secondary"
+                  style={styles.miniBtn}
+                  onPress={() => {
+                    setAccName('');
+                    setAccInstitution('');
+                    setAccBalance('');
+                    setFormErr(null);
+                    setAccountModal(true);
+                  }}
+                />
+              </View>
+              {accounts.length === 0 ? (
+                <Text style={theme.typography.caption}>No bank accounts recorded yet.</Text>
+              ) : (
+                accounts.map((acc) => (
+                  <View key={acc.id} style={[styles.rowItem, { borderBottomColor: theme.colors.border }]}>
+                    <CategoryIconBadge category={acc.accountType} kind="income" />
+                    <View style={{ flex: 1 }}>
+                      <Text style={theme.typography.bodyMedium}>{acc.name}</Text>
+                      <Text style={theme.typography.caption}>{acc.institution}</Text>
+                      <ProvenanceBadge provenance={acc.provenance} />
+                    </View>
+                    <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                      <Text style={[theme.typography.bodyMedium, theme.typography.numeric]}>
+                        {formatMoney(acc.actualBalance, acc.currency, profile.locale)}
+                      </Text>
+                      <Pressable onPress={() => deleteBankAccount(acc.id)}>
+                        <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>Remove</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))
+              )}
+            </Card>
+
+            <Card style={{ gap: 10 }}>
+              <View style={styles.headerRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={theme.typography.h3}>Income Sources</Text>
+                  {availableToSpend ? (
+                    <Text style={theme.typography.caption}>
+                      Expected {formatMoney(availableToSpend.expectedMonthlyIncome, profile.currency, profile.locale)}/mo · Received {formatMoney(availableToSpend.recordedMonthlyIncome, profile.currency, profile.locale)}
+                    </Text>
+                  ) : null}
+                </View>
+                <PrimaryButton
+                  title="+ Income"
+                  variant="secondary"
+                  style={styles.miniBtn}
+                  onPress={openNewIncome}
+                />
+              </View>
+              {incomeSources.length === 0 ? (
+                <Text style={theme.typography.caption}>
+                  Add recurring or irregular income sources so Nemo can calculate Available-to-Spend.
+                </Text>
+              ) : (
+                incomeSources.map((src) => (
+                  <View key={src.id} style={[styles.rowItem, { borderBottomColor: theme.colors.border }]}>
+                    <CategoryIconBadge category={src.category} kind="income" />
+                    <View style={{ flex: 1 }}>
+                      <Text style={theme.typography.bodyMedium}>{src.name}</Text>
+                      <Text style={theme.typography.caption}>
+                        {getFrequencyLabel(src.frequency, profile.country)} · {src.category}
+                      </Text>
+                    </View>
+                    <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                      <Text style={[theme.typography.bodyMedium, theme.typography.numeric]}>
+                        {formatMoney(src.amount, profile.currency, profile.locale)}
+                      </Text>
+                      <View style={{ flexDirection: 'row', gap: 12 }}>
+                        <Pressable onPress={() => openEditIncome(src)}>
+                          <Text style={[theme.typography.caption, { color: theme.colors.primary }]}>Edit</Text>
+                        </Pressable>
+                        <Pressable onPress={() => deleteIncomeSource(src.id)}>
+                          <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>Delete</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  </View>
+                ))
+              )}
+            </Card>
+          </>
+        ) : null}
+      </Animated.View>
 
       {/* Income Modal */}
       <Modal visible={incomeModal} transparent animationType="fade" onRequestClose={() => setIncomeModal(false)}>

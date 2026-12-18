@@ -12,10 +12,15 @@
   },
   "include": [
     "src/types/**/*.ts",
+    "src/utils/uuid.ts",
     "src/services/globalisation/**/*.ts",
     "src/services/finance/**/*.ts",
     "src/services/statements/**/*.ts",
     "src/services/ai/**/*.ts",
+    "src/services/supabase/mappers.ts",
+    "src/services/supabase/repositories.ts",
+    "src/store/workspaceController.ts",
+    "src/store/workspaceActions.ts",
     "tests/**/*.ts"
   ]
 }

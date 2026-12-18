@@ -20,9 +20,9 @@ import {
   Text,
   View,
 } from 'react-native';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { triggerCalmHaptic } from './src/components/DesignPrimitives';
-import { QuickActionsModal } from './src/components/QuickActionsModal';
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StateBanner, triggerCalmHaptic } from './src/components/DesignPrimitives';
+import { QuickActionsModal, QuickMode } from './src/components/QuickActionsModal';
 import { ActivityScreen } from './src/screens/ActivityScreen';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { HomeScreen } from './src/screens/HomeScreen';
@@ -52,10 +52,22 @@ function NemoShell() {
     isHydrating,
     session,
     workspace,
+    workspaceSnapshotStatus,
+    lastSuccessfulSyncAt,
+    syncError,
+    clearSyncError,
+    retrySupabaseSync,
+    signOut,
     activeTab,
     setActiveTab,
   } = useNemoStore();
   const [quickOpen, setQuickOpen] = useState(false);
+  const [quickMode, setQuickMode] = useState<QuickMode>('menu');
+
+  const openQuickModal = (mode: QuickMode = 'menu') => {
+    setQuickMode(mode);
+    setQuickOpen(true);
+  };
 
   const themeMode = workspace?.profile.themePreference ?? 'light';
   const reducedMotion = workspace?.profile.reducedMotionOverride ?? false;
@@ -64,12 +76,21 @@ function NemoShell() {
     <ThemeProvider mode={themeMode} reducedMotion={reducedMotion}>
       <ShellContent
         isHydrating={isHydrating}
-        hasSession={Boolean(session && workspace)}
+        hasSession={Boolean(session)}
+        hasWorkspace={Boolean(workspace)}
         onboardingCompleted={Boolean(workspace?.onboarding.isCompleted)}
+        workspaceSnapshotStatus={workspaceSnapshotStatus ?? 'unavailable'}
+        lastSuccessfulSyncAt={lastSuccessfulSyncAt ?? null}
+        syncError={syncError}
+        onClearSyncError={clearSyncError}
+        onRetrySync={retrySupabaseSync}
+        onSignOut={signOut}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         quickOpen={quickOpen}
-        setQuickOpen={setQuickOpen}
+        quickMode={quickMode}
+        onOpenQuick={openQuickModal}
+        onCloseQuick={() => setQuickOpen(false)}
       />
     </ThemeProvider>
   );
@@ -78,35 +99,64 @@ function NemoShell() {
 function ShellContent({
   isHydrating,
   hasSession,
+  hasWorkspace,
   onboardingCompleted,
+  workspaceSnapshotStatus,
+  lastSuccessfulSyncAt,
+  syncError,
+  onClearSyncError,
+  onRetrySync,
+  onSignOut,
   activeTab,
   setActiveTab,
   quickOpen,
-  setQuickOpen,
+  quickMode,
+  onOpenQuick,
+  onCloseQuick,
 }: {
   isHydrating: boolean;
   hasSession: boolean;
+  hasWorkspace: boolean;
   onboardingCompleted: boolean;
+  workspaceSnapshotStatus: 'unavailable' | 'synchronized' | 'cached_offline';
+  lastSuccessfulSyncAt: string | null;
+  syncError: string | null;
+  onClearSyncError: () => void;
+  onRetrySync: () => void;
+  onSignOut: () => void;
   activeTab: PrimaryTab;
   setActiveTab: (tab: PrimaryTab) => void;
   quickOpen: boolean;
-  setQuickOpen: (open: boolean) => void;
+  quickMode: QuickMode;
+  onOpenQuick: (mode?: QuickMode) => void;
+  onCloseQuick: () => void;
 }) {
   const { theme, isDark, reducedMotion } = useTheme();
+  const insets = useSafeAreaInsets();
   const fadeAnim = useRef(new Animated.Value(1)).current;
+  const slideAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     if (reducedMotion) {
       fadeAnim.setValue(1);
+      slideAnim.setValue(0);
       return;
     }
-    fadeAnim.setValue(0.86);
-    Animated.timing(fadeAnim, {
-      toValue: 1,
-      duration: 180,
-      useNativeDriver: true,
-    }).start();
-  }, [activeTab, reducedMotion, fadeAnim]);
+    fadeAnim.setValue(0.88);
+    slideAnim.setValue(4);
+    Animated.parallel([
+      Animated.timing(fadeAnim, {
+        toValue: 1,
+        duration: theme.motion.fast,
+        useNativeDriver: true,
+      }),
+      Animated.timing(slideAnim, {
+        toValue: 0,
+        duration: theme.motion.fast,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [activeTab, reducedMotion, fadeAnim, slideAnim, theme.motion.fast]);
 
   if (isHydrating) {
     return (
@@ -123,7 +173,38 @@ function ShellContent({
     return (
       <SafeAreaView style={[styles.flex, { backgroundColor: theme.colors.background }]}>
         <StatusBar style={isDark ? 'light' : 'dark'} />
+        {syncError ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 8 }}>
+            <StateBanner
+              kind="error"
+              title="Sync error"
+              message={syncError}
+              actionLabel="Dismiss"
+              onAction={onClearSyncError}
+            />
+          </View>
+        ) : null}
         <AuthScreen />
+      </SafeAreaView>
+    );
+  }
+
+  if (!hasWorkspace) {
+    return (
+      <SafeAreaView style={[styles.center, { backgroundColor: theme.colors.background, padding: 20 }]}>
+        <StatusBar style={isDark ? 'light' : 'dark'} />
+        <StateBanner
+          kind="error"
+          title="Could not load your financial workspace"
+          message={syncError ?? 'Unable to connect to Supabase. Please check your network and retry.'}
+          actionLabel="Retry Sync"
+          onAction={onRetrySync}
+        />
+        <Pressable onPress={onSignOut} style={{ marginTop: 12 }}>
+          <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+            Sign out
+          </Text>
+        </Pressable>
       </SafeAreaView>
     );
   }
@@ -132,6 +213,17 @@ function ShellContent({
     return (
       <SafeAreaView style={[styles.flex, { backgroundColor: theme.colors.background }]}>
         <StatusBar style={isDark ? 'light' : 'dark'} />
+        {syncError ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 8 }}>
+            <StateBanner
+              kind="error"
+              title="Could not save onboarding step"
+              message={syncError}
+              actionLabel="Dismiss"
+              onAction={onClearSyncError}
+            />
+          </View>
+        ) : null}
         <OnboardingScreen />
       </SafeAreaView>
     );
@@ -140,31 +232,67 @@ function ShellContent({
   return (
     <SafeAreaView style={[styles.flex, { backgroundColor: theme.colors.background }]}>
       <StatusBar style={isDark ? 'light' : 'dark'} />
+      {syncError ? (
+        <View style={{ paddingHorizontal: 16, paddingTop: 8 }}>
+          <StateBanner
+            kind="error"
+            title="Supabase sync failed"
+            message={syncError}
+            actionLabel="Dismiss"
+            onAction={onClearSyncError}
+          />
+        </View>
+      ) : null}
 
-      <Animated.View style={[styles.flex, { opacity: fadeAnim }]}>
-        {activeTab === 'Home' && <HomeScreen onOpenQuickActions={() => setQuickOpen(true)} />}
+      {workspaceSnapshotStatus === 'cached_offline' ? (
+        <View style={[styles.cachedSnapshotStrip, { backgroundColor: theme.colors.attentionBg, borderColor: theme.colors.attentionAccent }]}>
+          <Ionicons name="cloud-offline-outline" size={16} color={theme.colors.attentionText} />
+          <Text style={[theme.typography.caption, { color: theme.colors.attentionText, flex: 1 }]}>
+            Offline snapshot — last synced {lastSuccessfulSyncAt ? new Date(lastSuccessfulSyncAt).toLocaleString() : 'previously'}.
+          </Text>
+        </View>
+      ) : null}
+
+      <Animated.View
+        style={[
+          styles.flex,
+          { opacity: fadeAnim, transform: [{ translateY: slideAnim }] },
+        ]}
+      >
+        {activeTab === 'Home' && <HomeScreen onOpenQuickActions={onOpenQuick} />}
         {activeTab === 'Activity' && <ActivityScreen />}
         {activeTab === 'Plan' && <PlanScreen />}
         {activeTab === 'Nemo' && <NemoScreen />}
         {activeTab === 'Profile' && <ProfileScreen />}
       </Animated.View>
 
-      {/* Persistent Quick Actions Floating Button (hidden on Nemo composer screen to keep typing uncluttered) */}
-      {activeTab !== 'Nemo' ? (
+      {/* Contextual Add pill on Activity only; Plan uses section-scoped create buttons; Home uses QuickActionGrid */}
+      {activeTab === 'Activity' ? (
         <Pressable
           onPress={() => {
             triggerCalmHaptic('light');
-            setQuickOpen(true);
+            onOpenQuick('menu');
           }}
           accessibilityRole="button"
-          accessibilityLabel="Quick actions: Add income, Add expense, Ask Nemo"
+          accessibilityLabel="Add transaction"
           style={[
-            styles.fab,
+            styles.contextualFab,
             theme.shadows.floating,
-            { backgroundColor: theme.colors.primary },
+            {
+              backgroundColor: theme.colors.primary,
+              bottom: 76 + Math.max(0, insets.bottom - 8),
+            },
           ]}
         >
-          <Ionicons name="add" size={26} color={theme.colors.primaryText} />
+          <Ionicons name="add" size={20} color={theme.colors.primaryText} />
+          <Text
+            style={[
+              theme.typography.bodyMedium,
+              { color: theme.colors.primaryText, fontWeight: '600', fontSize: 14 },
+            ]}
+          >
+            Add
+          </Text>
         </Pressable>
       ) : null}
 
@@ -213,7 +341,7 @@ function ShellContent({
         })}
       </View>
 
-      <QuickActionsModal visible={quickOpen} onClose={() => setQuickOpen(false)} />
+      <QuickActionsModal visible={quickOpen} initialMode={quickMode} onClose={onCloseQuick} />
     </SafeAreaView>
   );
 }
@@ -259,6 +387,19 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
     minHeight: 62,
   },
+  cachedSnapshotStrip: {
+    marginHorizontal: 12,
+    marginTop: 6,
+    marginBottom: 4,
+    minHeight: 34,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
   tabItem: {
     flex: 1,
     alignItems: 'center',
@@ -269,14 +410,16 @@ const styles = StyleSheet.create({
   tabLabel: {
     fontSize: 11,
   },
-  fab: {
+  contextualFab: {
     position: 'absolute',
     right: 20,
-    bottom: 78,
-    width: 54,
-    height: 54,
-    borderRadius: 18,
+    bottom: 76,
+    height: 48,
+    paddingHorizontal: 18,
+    borderRadius: 16,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
   },
 });

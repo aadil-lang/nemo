@@ -1,6 +1,20 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { orchestrateNemoReply } from '../services/ai/nemoOrchestrator';
+import {
+  AgentTurnError,
+  getProposalOutcome,
+  isAgentBackendConfigured,
+  postAgentTurn,
+} from '../services/ai/agentClient';
 import {
   computeAvailableToSpend,
   computeBudgetStatuses,
@@ -10,20 +24,39 @@ import {
   COUNTRIES,
   getCurrentFinancialPeriod,
 } from '../services/globalisation/locale';
+import { runStatementProcessingPipeline } from '../services/statements/statementPipeline';
 import {
-  buildTransactionFingerprint,
-  confirmStatementCandidates,
-  runStatementProcessingPipeline,
-} from '../services/statements/statementPipeline';
-import { getEdgeFunctionUrl, getSupabaseClient, isSupabaseConfigured } from '../services/supabase/client';
+  getEdgeFunctionUrl,
+  getSupabaseClient,
+  isSupabaseConfigured,
+} from '../services/supabase/client';
+import {
+  deleteUserAiMessages,
+  insertAiMessageRow,
+  markOnboardingCompletedRow,
+  updateAiMessageProposalRow,
+} from '../services/supabase/repositories';
+import {
+  continuityScopeForSession,
+  loadNemoMessageDrafts,
+  loadTransactionDrafts,
+  saveNemoMessageDraft as persistNemoMessageDraft,
+  saveTransactionDraft as persistTransactionDraft,
+  updateNemoMessageDraftStatus,
+  updateTransactionDraftStatus,
+} from '../services/continuity/continuitySnapshotStorage';
+import {
+  transitionContinuityDraft,
+  type NemoMessageDraft,
+  type TransactionDraft,
+} from '../services/continuity/continuityContracts';
+import { generateUuid } from '../utils/uuid';
 import {
   AvailableToSpendBreakdown,
   BankAccount,
-  Budget,
   BudgetStatusItem,
   ChatMessage,
   ConsentRecord,
-  CountryCode,
   FinancialInsight,
   IncomeFrequency,
   IncomeSource,
@@ -32,127 +65,71 @@ import {
   OnboardingStepKey,
   PendingMutationProposal,
   PrimaryTab,
-  SavingsGoal,
   StatementCandidate,
   StatementJob,
   Transaction,
   TransactionKind,
+  TransactionNature,
   UserProfile,
 } from '../types/domain';
+import {
+  WorkspaceDeps,
+  buildConsentPatchUpdate,
+  buildDraftPatchUpdate,
+  defaultSaveLocalWorkspace,
+  executeAddBankAccount,
+  executeAddIncomeSource,
+  executeAddSavingsGoal,
+  executeAddTransaction,
+  executeConfirmProposal,
+  executeConfirmStatementImport,
+  executeContributeToGoal,
+  executeDeleteBankAccount,
+  executeDeleteBudget,
+  executeDeleteIncomeSource,
+  executeDeleteSavingsGoal,
+  executeDeleteTransaction,
+  executeFinishOnboarding,
+  executeUpdateIncomeSource,
+  executeUpdateTransaction,
+  executeUpsertBudget,
+  localDataStorageKey,
+  mutateProfileAndOnboarding,
+  runEpochGuardedHydration,
+} from './workspaceActions';
+import {
+  AuthSession,
+  INITIAL_STORE_STATE,
+  UserWorkspaceData,
+  WorkspaceCoordinator,
+  WorkspaceStoreState,
+  createInitialWorkspace,
+} from './workspaceController';
 
-export interface UserWorkspaceData {
-  profile: UserProfile;
-  onboarding: OnboardingState;
-  accounts: BankAccount[];
-  incomeSources: IncomeSource[];
-  transactions: Transaction[];
-  budgets: Budget[];
-  savingsGoals: SavingsGoal[];
-  statementJobs: StatementJob[];
-  chatMessages: ChatMessage[];
-}
-
-export interface AuthSession {
-  userId: string;
-  email: string;
-  mode: 'supabase' | 'local';
-  accessToken?: string;
-}
+export type { AuthSession, UserWorkspaceData } from './workspaceController';
 
 const SESSION_KEY = 'nemo:active_session:v1';
-const dataStorageKey = (userId: string) => `nemo:workspace:${userId}:v1`;
-
-function createInitialWorkspace(userId: string, email: string, preferredName = ''): UserWorkspaceData {
-  const now = new Date().toISOString();
-  const nameFromEmail = preferredName || email.split('@')[0] || 'Friend';
-  return {
-    profile: {
-      id: userId,
-      email,
-      fullName: nameFromEmail,
-      preferredName: nameFromEmail,
-      country: 'IN',
-      currency: 'INR',
-      locale: 'en-IN',
-      financialPeriodStartDay: 1,
-      employmentType: '',
-      financialLiteracyLevel: 'beginner',
-      primaryChallenges: [],
-      monthlySavingsTarget: 0,
-      existingDebtTotal: 0,
-      monthlyDebtPayment: 0,
-      themePreference: 'light',
-      reducedMotionOverride: false,
-      notifications: {
-        budgetWarnings: true,
-        billReminders: true,
-        goalMilestones: true,
-        weeklyCalmSummary: true,
-      },
-      consent: {
-        financialDataProcessing: false,
-        aiContextRetrieval: false,
-        statementParsing: false,
-        consentedAt: null,
-        consentVersion: '1.0',
-      },
-      createdAt: now,
-      updatedAt: now,
-    },
-    onboarding: {
-      currentStep: 'welcome',
-      completedSteps: [],
-      skippedSteps: [],
-      isCompleted: false,
-      allowDashboardWithIncomplete: false,
-      lastSavedAt: null,
-      draft: {
-        preferredName: nameFromEmail,
-        country: 'IN',
-        currency: 'INR',
-        employmentType: 'Salaried',
-        monthlyIncomeEstimate: '',
-        incomeFrequency: 'monthly',
-        fixedRentOrHousing: '',
-        fixedUtilitiesAndBills: '',
-        existingSavingsBalance: '',
-        existingDebtTotal: '',
-        monthlyDebtPayment: '',
-        primaryGoalTitle: '',
-        primaryGoalTarget: '',
-        challenges: [],
-        literacyLevel: 'beginner',
-      },
-    },
-    accounts: [],
-    incomeSources: [],
-    transactions: [],
-    budgets: [],
-    savingsGoals: [],
-    statementJobs: [],
-    chatMessages: [
-      {
-        id: `msg-welcome-${Date.now()}`,
-        userId,
-        role: 'nemo',
-        content:
-          "Hi! I'm Nemo. I keep all of your numbers grounded in your actual records and always ask before saving any changes. Ask me anything whenever you're ready.",
-        nemoState: 'happy',
-        followUpSuggestions: [
-          'How does Available-to-Spend work?',
-          'What should I set up first?',
-        ],
-        createdAt: now,
-      },
-    ],
-  };
-}
 
 interface NemoContextValue {
   isHydrating: boolean;
   session: AuthSession | null;
   workspace: UserWorkspaceData | null;
   isSupabaseMode: boolean;
+  syncError: string | null;
+  workspaceSnapshotStatus: 'unavailable' | 'synchronized' | 'cached_offline';
+  lastSuccessfulSyncAt: string | null;
+  transactionDrafts: TransactionDraft[];
+  nemoMessageDrafts: NemoMessageDraft[];
+  saveTransactionDraft: (input: Omit<TransactionDraft, 'draftId' | 'accountScope' | 'createdAt' | 'updatedAt' | 'status'> & { draftId?: string }) => Promise<TransactionDraft>;
+  restoreTransactionDraft: (draftId: string) => Promise<TransactionDraft | null>;
+  submitTransactionDraft: (draftId: string) => Promise<TransactionDraft | null>;
+  discardTransactionDraft: (draftId: string) => Promise<TransactionDraft | null>;
+  saveNemoMessageDraft: (input: { draftId?: string; clientMessageId: string; content: string }) => Promise<NemoMessageDraft>;
+  restoreNemoMessageDraft: (draftId: string) => Promise<NemoMessageDraft | null>;
+  submitNemoMessageDraft: (draftId: string) => Promise<NemoMessageDraft | null>;
+  discardNemoMessageDraft: (draftId: string) => Promise<NemoMessageDraft | null>;
+  clearSyncError: () => void;
+  retrySupabaseSync: () => Promise<void>;
   activeTab: PrimaryTab;
   setActiveTab: (tab: PrimaryTab) => void;
   globalNemoState: NemoState;
@@ -172,9 +149,14 @@ interface NemoContextValue {
     patch: Partial<OnboardingState['draft']>,
     step?: OnboardingStepKey,
   ) => Promise<void>;
-  markOnboardingStep: (step: OnboardingStepKey, status: 'completed' | 'skipped', nextStep: OnboardingStepKey) => Promise<void>;
+  markOnboardingStep: (
+    step: OnboardingStepKey,
+    status: 'completed' | 'skipped',
+    nextStep: OnboardingStepKey,
+  ) => Promise<void>;
   goToOnboardingStep: (step: OnboardingStepKey) => Promise<void>;
   finishOnboarding: (allowIncomplete?: boolean) => Promise<void>;
+  completeRemoteOnboarding: () => Promise<void>;
   reopenOnboarding: () => Promise<void>;
   updateProfile: (patch: Partial<UserProfile>) => Promise<void>;
   updateConsent: (consentPatch: Partial<ConsentRecord>) => Promise<void>;
@@ -191,11 +173,17 @@ interface NemoContextValue {
   deleteIncomeSource: (id: string) => Promise<void>;
   addTransaction: (input: {
     kind: TransactionKind;
+    transactionNature?: TransactionNature;
     amount: number;
     category: string;
     description: string;
     occurredAt: string;
+    postedAt?: string;
     merchant?: string;
+    accountId?: string;
+    destinationAccountId?: string;
+    savingsGoalId?: string;
+    originalTransactionId?: string;
     provenance?: Transaction['provenance'];
   }) => Promise<void>;
   updateTransaction: (id: string, patch: Partial<Transaction>) => Promise<void>;
@@ -228,750 +216,716 @@ interface NemoContextValue {
   ) => Promise<void>;
   confirmStatementImport: (jobId: string) => Promise<number>;
   // AI Companion
-  sendNemoPrompt: (prompt: string) => Promise<void>;
-  confirmProposal: (messageId: string, proposal: PendingMutationProposal) => Promise<void>;
+  sendNemoPrompt: (prompt: string, options?: { clientMessageId?: string }) => Promise<void>;
+  confirmProposal: (messageId: string, proposal: PendingMutationProposal) => Promise<{ outcome: 'confirmed' | 'already_confirmed'; refreshPending: boolean }>;
   cancelProposal: (messageId: string) => Promise<void>;
   clearChatHistory: () => Promise<void>;
 }
 
 const NemoStoreContext = createContext<NemoContextValue | null>(null);
 
+const DEFAULT_DEPS: WorkspaceDeps = {
+  getSupabase: getSupabaseClient,
+  saveLocalWorkspace: defaultSaveLocalWorkspace,
+};
+
 export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
-  const [isHydrating, setIsHydrating] = useState(true);
-  const [session, setSession] = useState<AuthSession | null>(null);
-  const [workspace, setWorkspace] = useState<UserWorkspaceData | null>(null);
-  const [activeTab, setActiveTab] = useState<PrimaryTab>('Home');
-  const [globalNemoState, setGlobalNemoState] = useState<NemoState>('idle');
+  const coordinatorRef = useRef<WorkspaceCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new WorkspaceCoordinator(INITIAL_STORE_STATE);
+  }
+  const coordinator = coordinatorRef.current;
 
-  const persistWorkspace = useCallback(async (next: UserWorkspaceData, activeSession?: AuthSession | null) => {
-    setWorkspace(next);
-    await AsyncStorage.setItem(dataStorageKey(next.profile.id), JSON.stringify(next));
+  const [storeState, setStoreState] = useState<WorkspaceStoreState>(() =>
+    coordinator.getState(),
+  );
 
-    const s = activeSession ?? session;
-    const supabase = getSupabaseClient();
-    if (supabase && s?.mode === 'supabase') {
-      await supabase.from('user_profiles').upsert({
-        id: next.profile.id,
-        email: next.profile.email,
-        full_name: next.profile.fullName,
-        preferred_name: next.profile.preferredName,
-        country: next.profile.country,
-        currency: next.profile.currency,
-        locale: next.profile.locale,
-        financial_period_start_day: next.profile.financialPeriodStartDay,
-        employment_type: next.profile.employmentType,
-        financial_literacy_level: next.profile.financialLiteracyLevel,
-        primary_challenges: next.profile.primaryChallenges,
-        monthly_savings_target: next.profile.monthlySavingsTarget,
-        existing_debt_total: next.profile.existingDebtTotal,
-        monthly_debt_payment: next.profile.monthlyDebtPayment,
-        theme_preference: next.profile.themePreference,
-        reduced_motion_override: next.profile.reducedMotionOverride,
-        notifications: next.profile.notifications,
-        consent_financial_processing: next.profile.consent.financialDataProcessing,
-        consent_ai_context: next.profile.consent.aiContextRetrieval,
-        consent_statement_parsing: next.profile.consent.statementParsing,
-        consented_at: next.profile.consent.consentedAt,
-        onboarding_state: next.onboarding,
-      });
+  useEffect(() => {
+    return coordinator.subscribe(setStoreState);
+  }, [coordinator]);
+
+  const {
+    isHydrating,
+    authEpoch,
+    session,
+    workspace,
+    syncError,
+    workspaceSnapshotStatus = 'unavailable',
+    lastSuccessfulSyncAt = null,
+    activeTab,
+    globalNemoState,
+  } = storeState;
+  const [transactionDrafts, setTransactionDrafts] = useState<TransactionDraft[]>([]);
+  const [nemoMessageDrafts, setNemoMessageDrafts] = useState<NemoMessageDraft[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    if (!session) {
+      setTransactionDrafts([]);
+      setNemoMessageDrafts([]);
+      return () => { active = false; };
     }
-  }, [session]);
+    const targetEpoch = authEpoch;
+    const scope = continuityScopeForSession(session);
+    void Promise.all([loadTransactionDrafts(scope), loadNemoMessageDrafts(scope)]).then(([transactions, messages]) => {
+      if (active && coordinator.isEpochAndUserCurrent(targetEpoch, session.userId)) {
+        setTransactionDrafts(transactions);
+        setNemoMessageDrafts(messages);
+      }
+    });
+    return () => { active = false; };
+  }, [authEpoch, coordinator, session?.mode, session?.userId]);
 
-  const loadWorkspaceForUser = useCallback(async (userId: string, email: string, preferredName?: string) => {
-    const raw = await AsyncStorage.getItem(dataStorageKey(userId));
-    if (raw) {
-      const parsed = JSON.parse(raw) as UserWorkspaceData;
-      setWorkspace(parsed);
-      return parsed;
-    }
-    const fresh = createInitialWorkspace(userId, email, preferredName);
-    await AsyncStorage.setItem(dataStorageKey(userId), JSON.stringify(fresh));
-    setWorkspace(fresh);
-    return fresh;
-  }, []);
+  const saveTransactionDraft = useCallback(async (input: Omit<TransactionDraft, 'draftId' | 'accountScope' | 'createdAt' | 'updatedAt' | 'status'> & { draftId?: string }) => {
+    const current = coordinator.getState();
+    if (!current.session) throw new Error('Workspace is not authenticated.');
+    const scope = continuityScopeForSession(current.session);
+    const existing = input.draftId ? transactionDrafts.find((draft) => draft.draftId === input.draftId) : undefined;
+    const now = new Date().toISOString();
+    const draft: TransactionDraft = {
+      ...input,
+      draftId: input.draftId ?? generateUuid(),
+      accountScope: scope,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      status: existing ? 'edited' : 'created',
+    };
+    const saved = await persistTransactionDraft(scope, draft);
+    if (coordinator.isEpochAndUserCurrent(current.authEpoch, current.session.userId)) setTransactionDrafts((items) => [...items.filter((item) => item.draftId !== saved.draftId), saved]);
+    return saved;
+  }, [coordinator, transactionDrafts]);
+
+  const transitionTransactionDraft = useCallback(async (draftId: string, transition: 'restore' | 'submit' | 'discard') => {
+    const current = coordinator.getState();
+    const draft = transactionDrafts.find((item) => item.draftId === draftId);
+    if (!current.session || !draft) return null;
+    const next = transitionContinuityDraft(draft, { type: transition, at: new Date().toISOString() });
+    const saved = await updateTransactionDraftStatus(continuityScopeForSession(current.session), draftId, next.status, next.updatedAt);
+    if (coordinator.isEpochAndUserCurrent(current.authEpoch, current.session.userId)) setTransactionDrafts((items) => items.map((item) => item.draftId === draftId ? next : item));
+    return saved ?? next;
+  }, [coordinator, transactionDrafts]);
+
+  const saveNemoMessageDraft = useCallback(async (input: { draftId?: string; clientMessageId: string; content: string }) => {
+    const current = coordinator.getState();
+    if (!current.session) throw new Error('Workspace is not authenticated.');
+    const scope = continuityScopeForSession(current.session);
+    const existing = input.draftId ? nemoMessageDrafts.find((draft) => draft.draftId === input.draftId) : undefined;
+    const now = new Date().toISOString();
+    const draft: NemoMessageDraft = { ...input, draftId: input.draftId ?? generateUuid(), accountScope: scope, createdAt: existing?.createdAt ?? now, updatedAt: now, status: existing ? 'edited' : 'created' };
+    const saved = await persistNemoMessageDraft(scope, draft);
+    if (coordinator.isEpochAndUserCurrent(current.authEpoch, current.session.userId)) setNemoMessageDrafts((items) => [...items.filter((item) => item.draftId !== saved.draftId), saved]);
+    return saved;
+  }, [coordinator, nemoMessageDrafts]);
+
+  const transitionNemoMessageDraft = useCallback(async (draftId: string, transition: 'restore' | 'submit' | 'discard') => {
+    const current = coordinator.getState();
+    const draft = nemoMessageDrafts.find((item) => item.draftId === draftId);
+    if (!current.session || !draft) return null;
+    const next = transitionContinuityDraft(draft, { type: transition, at: new Date().toISOString() });
+    const saved = await updateNemoMessageDraftStatus(continuityScopeForSession(current.session), draftId, next.status, next.updatedAt);
+    if (coordinator.isEpochAndUserCurrent(current.authEpoch, current.session.userId)) setNemoMessageDrafts((items) => items.map((item) => item.draftId === draftId ? next : item));
+    return saved ?? next;
+  }, [coordinator, nemoMessageDrafts]);
+
+  const clearSyncError = useCallback(() => {
+    coordinator.dispatch({ type: 'SET_SYNC_ERROR', error: null });
+  }, [coordinator]);
+
+  const setActiveTab = useCallback(
+    (tab: PrimaryTab) => {
+      coordinator.dispatch({ type: 'SET_ACTIVE_TAB', tab });
+    },
+    [coordinator],
+  );
+
+  const setGlobalNemoState = useCallback(
+    (state: NemoState) => {
+      coordinator.dispatch({ type: 'SET_GLOBAL_NEMO_STATE', state });
+    },
+    [coordinator],
+  );
+
+  const loadLocalWorkspace = useCallback(
+    async (
+      epoch: number,
+      userId: string,
+      email: string,
+      preferredName = '',
+    ): Promise<void> => {
+      try {
+        const raw = await AsyncStorage.getItem(localDataStorageKey(userId));
+        const loaded = raw
+          ? (JSON.parse(raw) as UserWorkspaceData)
+          : createInitialWorkspace(userId, email, preferredName);
+        if (!raw) {
+          await AsyncStorage.setItem(localDataStorageKey(userId), JSON.stringify(loaded));
+        }
+        coordinator.dispatch({
+          type: 'HYDRATION_SUCCEEDED',
+          epoch,
+          userId,
+          workspace: loaded,
+        });
+      } catch (err) {
+        coordinator.dispatch({
+          type: 'HYDRATION_FAILED',
+          epoch,
+          userId,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to load local workspace.',
+        });
+      }
+    },
+    [coordinator],
+  );
+
+  const retrySupabaseSync = useCallback(async () => {
+    const current = coordinator.getState();
+    if (!current.session || current.session.mode !== 'supabase') return;
+    coordinator.dispatch({ type: 'SET_SYNC_ERROR', error: null });
+    await runEpochGuardedHydration(coordinator, DEFAULT_DEPS, {
+      epoch: current.authEpoch,
+      userId: current.session.userId,
+      email: current.session.email,
+    });
+  }, [coordinator]);
 
   useEffect(() => {
     let mounted = true;
-    async function hydrate() {
-      try {
-        const supabase = getSupabaseClient();
-        if (supabase) {
-          const { data } = await supabase.auth.getSession();
-          if (data.session?.user && mounted) {
-            const authSess: AuthSession = {
-              userId: data.session.user.id,
-              email: data.session.user.email ?? '',
-              mode: 'supabase',
-              accessToken: data.session.access_token,
-            };
-            setSession(authSess);
-            await loadWorkspaceForUser(authSess.userId, authSess.email);
+
+    async function hydrateInitial() {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { data, error } = await supabase.auth.getSession();
+        if (!mounted) return;
+        if (error) {
+          coordinator.dispatch({ type: 'FINISH_INITIAL_HYDRATION_EMPTY' });
+          coordinator.dispatch({
+            type: 'SET_SYNC_ERROR',
+            error: `Authentication session error: ${error.message}`,
+          });
+          return;
+        }
+        if (data.session?.user) {
+          const authSess: AuthSession = {
+            userId: data.session.user.id,
+            email: data.session.user.email ?? '',
+            mode: 'supabase',
+            accessToken: data.session.access_token,
+          };
+          const next = coordinator.dispatch({
+            type: 'BEGIN_AUTH_SESSION',
+            session: authSess,
+            isHydrating: true,
+          });
+          await runEpochGuardedHydration(coordinator, DEFAULT_DEPS, {
+            epoch: next.authEpoch,
+            userId: authSess.userId,
+            email: authSess.email,
+          });
+          return;
+        }
+      }
+
+      const savedSessionRaw = await AsyncStorage.getItem(SESSION_KEY);
+      if (!mounted) return;
+      if (savedSessionRaw) {
+        try {
+          const savedSession = JSON.parse(savedSessionRaw) as AuthSession;
+          if (savedSession.mode === 'local') {
+            const next = coordinator.dispatch({
+              type: 'BEGIN_AUTH_SESSION',
+              session: savedSession,
+              isHydrating: true,
+            });
+            await loadLocalWorkspace(
+              next.authEpoch,
+              savedSession.userId,
+              savedSession.email,
+            );
             return;
           }
+          // Never hydrate an authenticated Supabase session from local AsyncStorage
+          await AsyncStorage.removeItem(SESSION_KEY);
+        } catch {
+          await AsyncStorage.removeItem(SESSION_KEY);
         }
-
-        const savedSessionRaw = await AsyncStorage.getItem(SESSION_KEY);
-        if (savedSessionRaw && mounted) {
-          const savedSession = JSON.parse(savedSessionRaw) as AuthSession;
-          setSession(savedSession);
-          await loadWorkspaceForUser(savedSession.userId, savedSession.email);
-        }
-      } finally {
-        if (mounted) setIsHydrating(false);
       }
+
+      coordinator.dispatch({ type: 'FINISH_INITIAL_HYDRATION_EMPTY' });
     }
-    hydrate();
+
+    hydrateInitial();
+
+    const supabase = getSupabaseClient();
+    const sub = supabase?.auth.onAuthStateChange((event, newSession) => {
+      if (!mounted) return;
+      // Strictly synchronous inside Supabase auth callback; external hydration
+      // is scheduled via microtask outside the callback to avoid auth deadlocks.
+      coordinator.applyAuthEvent(
+        event,
+        newSession
+          ? {
+              user: { id: newSession.user.id, email: newSession.user.email },
+              access_token: newSession.access_token,
+            }
+          : null,
+        (target) => {
+          if (!mounted) return;
+          void runEpochGuardedHydration(coordinator, DEFAULT_DEPS, target);
+        },
+        () => {
+          void AsyncStorage.removeItem(SESSION_KEY);
+        },
+      );
+    });
+
     return () => {
       mounted = false;
+      sub?.data.subscription.unsubscribe();
     };
-  }, [loadWorkspaceForUser]);
+  }, [coordinator, loadLocalWorkspace]);
 
-  const signIn = useCallback(async (email: string, password: string) => {
-    const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail.includes('@') || password.length < 6) {
-      return { ok: false, error: 'Enter a valid email and a password of at least 6 characters.' };
-    }
-
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: trimmedEmail,
-        password,
-      });
-      if (error || !data.user) {
-        return { ok: false, error: error?.message ?? 'Sign-in failed.' };
+  const signIn = useCallback(
+    async (email: string, password: string) => {
+      const trimmedEmail = email.trim().toLowerCase();
+      if (!trimmedEmail.includes('@') || password.length < 6) {
+        return {
+          ok: false,
+          error: 'Enter a valid email and a password of at least 6 characters.',
+        };
       }
-      const nextSession: AuthSession = {
-        userId: data.user.id,
-        email: data.user.email ?? trimmedEmail,
-        mode: 'supabase',
-        accessToken: data.session?.access_token,
-      };
-      setSession(nextSession);
-      await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
-      await loadWorkspaceForUser(nextSession.userId, nextSession.email);
-      return { ok: true };
-    }
 
-    // Isolated local user session scoped deterministically by normalized email
-    const localUserId = `local-${trimmedEmail.replace(/[^a-z0-9]/g, '_')}`;
-    const nextSession: AuthSession = {
-      userId: localUserId,
-      email: trimmedEmail,
-      mode: 'local',
-    };
-    setSession(nextSession);
-    await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
-    await loadWorkspaceForUser(localUserId, trimmedEmail);
-    return { ok: true };
-  }, [loadWorkspaceForUser]);
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        // Clear previous user immediately and bump auth epoch before async auth call
+        const preAuthState = coordinator.dispatch({
+          type: 'BEGIN_AUTH_SESSION',
+          session: null,
+          isHydrating: true,
+        });
+        const signInEpoch = preAuthState.authEpoch;
+        coordinator.beginInteractiveAuth(signInEpoch);
 
-  const signUp = useCallback(async (email: string, password: string, name: string) => {
-    const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail.includes('@') || password.length < 6) {
-      return { ok: false, error: 'Enter a valid email and password (minimum 6 characters).' };
-    }
+        let data: Awaited<ReturnType<typeof supabase.auth.signInWithPassword>>['data'];
+        let error: Awaited<ReturnType<typeof supabase.auth.signInWithPassword>>['error'];
+        try {
+          const res = await supabase.auth.signInWithPassword({
+            email: trimmedEmail,
+            password,
+          });
+          data = res.data;
+          error = res.error;
+        } finally {
+          coordinator.endInteractiveAuth(signInEpoch);
+        }
+        if (coordinator.getState().authEpoch !== signInEpoch) {
+          return { ok: false, error: 'Sign-in was superseded by another session change.' };
+        }
+        if (error || !data.user) {
+          coordinator.dispatch({ type: 'FINISH_INITIAL_HYDRATION_EMPTY' });
+          return { ok: false, error: error?.message ?? 'Sign-in failed.' };
+        }
 
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      const { data, error } = await supabase.auth.signUp({
-        email: trimmedEmail,
-        password,
-        options: { data: { full_name: name.trim() } },
-      });
-      if (error || !data.user) {
-        return { ok: false, error: error?.message ?? 'Account creation failed.' };
+        const nextSession: AuthSession = {
+          userId: data.user.id,
+          email: data.user.email ?? trimmedEmail,
+          mode: 'supabase',
+          accessToken: data.session?.access_token,
+        };
+        const activeState = coordinator.dispatch({
+          type: 'BEGIN_AUTH_SESSION',
+          session: nextSession,
+          isHydrating: true,
+        });
+        await AsyncStorage.removeItem(SESSION_KEY);
+
+        const ok = await runEpochGuardedHydration(coordinator, DEFAULT_DEPS, {
+          epoch: activeState.authEpoch,
+          userId: nextSession.userId,
+          email: nextSession.email,
+        });
+        if (!ok) {
+          const err = coordinator.getState().syncError ?? 'Loading workspace failed.';
+          await supabase.auth.signOut();
+          return { ok: false, error: err };
+        }
+        return { ok: true };
       }
+
+      const localUserId = `local-${trimmedEmail.replace(/[^a-z0-9]/g, '_')}`;
       const nextSession: AuthSession = {
-        userId: data.user.id,
-        email: data.user.email ?? trimmedEmail,
-        mode: 'supabase',
-        accessToken: data.session?.access_token,
+        userId: localUserId,
+        email: trimmedEmail,
+        mode: 'local',
       };
-      setSession(nextSession);
+      const next = coordinator.dispatch({
+        type: 'BEGIN_AUTH_SESSION',
+        session: nextSession,
+        isHydrating: true,
+      });
       await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
-      await loadWorkspaceForUser(nextSession.userId, nextSession.email, name.trim());
+      await loadLocalWorkspace(next.authEpoch, localUserId, trimmedEmail);
       return { ok: true };
-    }
+    },
+    [coordinator, loadLocalWorkspace],
+  );
 
-    const localUserId = `local-${trimmedEmail.replace(/[^a-z0-9]/g, '_')}`;
-    const nextSession: AuthSession = {
-      userId: localUserId,
-      email: trimmedEmail,
-      mode: 'local',
-    };
-    setSession(nextSession);
-    await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
-    await loadWorkspaceForUser(localUserId, trimmedEmail, name.trim());
-    return { ok: true };
-  }, [loadWorkspaceForUser]);
+  const signUp = useCallback(
+    async (email: string, password: string, name: string) => {
+      const trimmedEmail = email.trim().toLowerCase();
+      if (!trimmedEmail.includes('@') || password.length < 6) {
+        return {
+          ok: false,
+          error: 'Enter a valid email and password (minimum 6 characters).',
+        };
+      }
 
-  const enterLocalWorkspace = useCallback(async (name: string, email: string) => {
-    const cleanEmail = (email.trim() || 'local@nemo.app').toLowerCase();
-    const localUserId = `local-${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
-    const nextSession: AuthSession = {
-      userId: localUserId,
-      email: cleanEmail,
-      mode: 'local',
-    };
-    setSession(nextSession);
-    await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
-    await loadWorkspaceForUser(localUserId, cleanEmail, name.trim() || 'Friend');
-  }, [loadWorkspaceForUser]);
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const preAuthState = coordinator.dispatch({
+          type: 'BEGIN_AUTH_SESSION',
+          session: null,
+          isHydrating: true,
+        });
+        const signUpEpoch = preAuthState.authEpoch;
+        coordinator.beginInteractiveAuth(signUpEpoch);
+
+        let data: Awaited<ReturnType<typeof supabase.auth.signUp>>['data'];
+        let error: Awaited<ReturnType<typeof supabase.auth.signUp>>['error'];
+        try {
+          const res = await supabase.auth.signUp({
+            email: trimmedEmail,
+            password,
+            options: { data: { full_name: name.trim() } },
+          });
+          data = res.data;
+          error = res.error;
+        } finally {
+          coordinator.endInteractiveAuth(signUpEpoch);
+        }
+        if (coordinator.getState().authEpoch !== signUpEpoch) {
+          return { ok: false, error: 'Sign-up was superseded by another session change.' };
+        }
+        if (error || !data.user) {
+          coordinator.dispatch({ type: 'FINISH_INITIAL_HYDRATION_EMPTY' });
+          return { ok: false, error: error?.message ?? 'Account creation failed.' };
+        }
+        if (!data.session) {
+          coordinator.dispatch({ type: 'FINISH_INITIAL_HYDRATION_EMPTY' });
+          return {
+            ok: false,
+            error:
+              'Account created! Please confirm your email address, then sign in to load your workspace.',
+          };
+        }
+
+        const nextSession: AuthSession = {
+          userId: data.user.id,
+          email: data.user.email ?? trimmedEmail,
+          mode: 'supabase',
+          accessToken: data.session.access_token,
+        };
+        const activeState = coordinator.dispatch({
+          type: 'BEGIN_AUTH_SESSION',
+          session: nextSession,
+          isHydrating: true,
+        });
+        await AsyncStorage.removeItem(SESSION_KEY);
+
+        const ok = await runEpochGuardedHydration(coordinator, DEFAULT_DEPS, {
+          epoch: activeState.authEpoch,
+          userId: nextSession.userId,
+          email: nextSession.email,
+          preferredName: name.trim(),
+        });
+        if (!ok) {
+          return {
+            ok: false,
+            error: coordinator.getState().syncError ?? 'Initializing workspace failed.',
+          };
+        }
+        return { ok: true };
+      }
+
+      const localUserId = `local-${trimmedEmail.replace(/[^a-z0-9]/g, '_')}`;
+      const nextSession: AuthSession = {
+        userId: localUserId,
+        email: trimmedEmail,
+        mode: 'local',
+      };
+      const next = coordinator.dispatch({
+        type: 'BEGIN_AUTH_SESSION',
+        session: nextSession,
+        isHydrating: true,
+      });
+      await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+      await loadLocalWorkspace(next.authEpoch, localUserId, trimmedEmail, name.trim());
+      return { ok: true };
+    },
+    [coordinator, loadLocalWorkspace],
+  );
+
+  const enterLocalWorkspace = useCallback(
+    async (name: string, email: string) => {
+      const cleanEmail = (email.trim() || 'local@nemo.app').toLowerCase();
+      const localUserId = `local-${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+      const nextSession: AuthSession = {
+        userId: localUserId,
+        email: cleanEmail,
+        mode: 'local',
+      };
+      const next = coordinator.dispatch({
+        type: 'BEGIN_AUTH_SESSION',
+        session: nextSession,
+        isHydrating: true,
+      });
+      await AsyncStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+      await loadLocalWorkspace(
+        next.authEpoch,
+        localUserId,
+        cleanEmail,
+        name.trim() || 'Friend',
+      );
+    },
+    [coordinator, loadLocalWorkspace],
+  );
 
   const signOut = useCallback(async () => {
+    coordinator.dispatch({ type: 'SIGN_OUT' });
+    await AsyncStorage.removeItem(SESSION_KEY);
     const supabase = getSupabaseClient();
     if (supabase) {
       await supabase.auth.signOut();
     }
-    await AsyncStorage.removeItem(SESSION_KEY);
-    setSession(null);
-    setWorkspace(null);
-    setActiveTab('Home');
-  }, []);
+  }, [coordinator]);
 
   const updateOnboardingDraft = useCallback(
-    async (patch: Partial<OnboardingState['draft']>, step?: OnboardingStepKey) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const nextCountry = (patch.country ?? workspace.onboarding.draft.country) as CountryCode;
-      const countryCfg = COUNTRIES[nextCountry] ?? COUNTRIES.IN;
-      const nextCurrency = patch.currency ?? (patch.country ? countryCfg.defaultCurrency : workspace.onboarding.draft.currency);
-
-      const next: UserWorkspaceData = {
-        ...workspace,
-        profile: {
-          ...workspace.profile,
-          preferredName: patch.preferredName ?? workspace.profile.preferredName,
-          country: nextCountry,
-          currency: nextCurrency,
-          locale: patch.country ? countryCfg.defaultLocale : workspace.profile.locale,
-          employmentType: patch.employmentType ?? workspace.profile.employmentType,
-          financialLiteracyLevel: patch.literacyLevel ?? workspace.profile.financialLiteracyLevel,
-          primaryChallenges: patch.challenges ?? workspace.profile.primaryChallenges,
-          updatedAt: now,
-        },
-        onboarding: {
-          ...workspace.onboarding,
-          currentStep: step ?? workspace.onboarding.currentStep,
-          lastSavedAt: now,
-          draft: {
-            ...workspace.onboarding.draft,
-            ...patch,
-            country: nextCountry,
-            currency: nextCurrency,
-          },
-        },
-      };
-      await persistWorkspace(next);
-    },
-    [workspace, persistWorkspace],
+    (patch: Partial<OnboardingState['draft']>, step?: OnboardingStepKey) =>
+      mutateProfileAndOnboarding(coordinator, DEFAULT_DEPS, (prev) =>
+        buildDraftPatchUpdate(prev, patch, step),
+      ),
+    [coordinator],
   );
 
   const markOnboardingStep = useCallback(
-    async (step: OnboardingStepKey, status: 'completed' | 'skipped', nextStep: OnboardingStepKey) => {
-      if (!workspace) return;
-      const completedSet = new Set(workspace.onboarding.completedSteps);
-      const skippedSet = new Set(workspace.onboarding.skippedSteps);
-      if (status === 'completed') {
-        completedSet.add(step);
-        skippedSet.delete(step);
-      } else {
-        skippedSet.add(step);
-        completedSet.delete(step);
-      }
-      const next: UserWorkspaceData = {
-        ...workspace,
-        onboarding: {
-          ...workspace.onboarding,
-          currentStep: nextStep,
-          completedSteps: [...completedSet],
-          skippedSteps: [...skippedSet],
-          lastSavedAt: new Date().toISOString(),
-        },
-      };
-      await persistWorkspace(next);
-    },
-    [workspace, persistWorkspace],
+    (
+      step: OnboardingStepKey,
+      status: 'completed' | 'skipped',
+      nextStep: OnboardingStepKey,
+    ) =>
+      mutateProfileAndOnboarding(coordinator, DEFAULT_DEPS, (prev) => {
+        const completedSet = new Set(prev.onboarding.completedSteps);
+        const skippedSet = new Set(prev.onboarding.skippedSteps);
+        if (status === 'completed') {
+          completedSet.add(step);
+          skippedSet.delete(step);
+        } else {
+          skippedSet.add(step);
+          completedSet.delete(step);
+        }
+        return {
+          profile: prev.profile,
+          onboarding: {
+            ...prev.onboarding,
+            currentStep: nextStep,
+            completedSteps: [...completedSet],
+            skippedSteps: [...skippedSet],
+            lastSavedAt: new Date().toISOString(),
+          },
+        };
+      }),
+    [coordinator],
   );
 
   const goToOnboardingStep = useCallback(
-    async (step: OnboardingStepKey) => {
-      if (!workspace) return;
-      await persistWorkspace({
-        ...workspace,
+    (step: OnboardingStepKey) =>
+      mutateProfileAndOnboarding(coordinator, DEFAULT_DEPS, (prev) => ({
+        profile: prev.profile,
         onboarding: {
-          ...workspace.onboarding,
+          ...prev.onboarding,
           currentStep: step,
         },
-      });
-    },
-    [workspace, persistWorkspace],
+      })),
+    [coordinator],
   );
 
   const finishOnboarding = useCallback(
-    async (allowIncomplete = false) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const draft = workspace.onboarding.draft;
-      const userId = workspace.profile.id;
-      const currency = workspace.profile.currency;
-
-      const nextIncomeSources = [...workspace.incomeSources];
-      const parsedIncome = Number(draft.monthlyIncomeEstimate);
-      if (Number.isFinite(parsedIncome) && parsedIncome > 0 && nextIncomeSources.length === 0) {
-        nextIncomeSources.push({
-          id: `inc-onb-${Date.now()}`,
-          userId,
-          name: draft.employmentType ? `${draft.employmentType} Income` : 'Primary Income',
-          amount: parsedIncome,
-          currency,
-          frequency: draft.incomeFrequency,
-          category: 'Salary',
-          isActive: true,
-          provenance: 'user_entered',
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-
-      const nextBudgets = [...workspace.budgets];
-      const rentAmt = Number(draft.fixedRentOrHousing);
-      if (Number.isFinite(rentAmt) && rentAmt > 0) {
-        const rentCat = COUNTRIES[workspace.profile.country].expenseCategories[0];
-        if (!nextBudgets.some((b) => b.category === rentCat)) {
-          nextBudgets.push({
-            id: `bud-rent-${Date.now()}`,
-            userId,
-            category: rentCat,
-            monthlyLimit: rentAmt,
-            currency,
-            alertThresholdPct: 80,
-            provenance: 'user_entered',
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-      }
-
-      const utilAmt = Number(draft.fixedUtilitiesAndBills);
-      if (Number.isFinite(utilAmt) && utilAmt > 0) {
-        const utilCat =
-          COUNTRIES[workspace.profile.country].expenseCategories.find((c) => /utilit/i.test(c)) ??
-          'Utilities';
-        if (!nextBudgets.some((b) => b.category === utilCat)) {
-          nextBudgets.push({
-            id: `bud-util-${Date.now() + 1}`,
-            userId,
-            category: utilCat,
-            monthlyLimit: utilAmt,
-            currency,
-            alertThresholdPct: 80,
-            provenance: 'user_entered',
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-      }
-
-      const nextAccounts = [...workspace.accounts];
-      const existingSav = Number(draft.existingSavingsBalance);
-      if (Number.isFinite(existingSav) && existingSav > 0 && nextAccounts.length === 0) {
-        nextAccounts.push({
-          id: `acc-onb-${Date.now()}`,
-          userId,
-          name: 'Primary Savings / Checking',
-          institution: 'Self-reported',
-          accountType: 'savings',
-          currency,
-          actualBalance: existingSav,
-          provenance: 'user_entered',
-          lastReconciledAt: now,
-        });
-      }
-
-      const nextGoals = [...workspace.savingsGoals];
-      const goalTarget = Number(draft.primaryGoalTarget);
-      if (draft.primaryGoalTitle.trim() && Number.isFinite(goalTarget) && goalTarget > 0 && nextGoals.length === 0) {
-        const oneYearAhead = new Date();
-        oneYearAhead.setFullYear(oneYearAhead.getFullYear() + 1);
-        nextGoals.push({
-          id: `goal-onb-${Date.now()}`,
-          userId,
-          title: draft.primaryGoalTitle.trim(),
-          targetAmount: goalTarget,
-          currentAmount: Number.isFinite(existingSav) && existingSav > 0 ? Math.min(existingSav, goalTarget) : 0,
-          targetDate: oneYearAhead.toISOString().slice(0, 10),
-          currency,
-          provenance: 'user_entered',
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-
-      const debtTotal = Number(draft.existingDebtTotal);
-      const debtMonthly = Number(draft.monthlyDebtPayment);
-
-      const next: UserWorkspaceData = {
-        ...workspace,
-        profile: {
-          ...workspace.profile,
-          preferredName: draft.preferredName || workspace.profile.preferredName,
-          employmentType: draft.employmentType,
-          financialLiteracyLevel: draft.literacyLevel,
-          primaryChallenges: draft.challenges,
-          existingDebtTotal: Number.isFinite(debtTotal) && debtTotal > 0 ? debtTotal : 0,
-          monthlyDebtPayment: Number.isFinite(debtMonthly) && debtMonthly > 0 ? debtMonthly : 0,
-          monthlySavingsTarget:
-            workspace.profile.monthlySavingsTarget > 0
-              ? workspace.profile.monthlySavingsTarget
-              : Number.isFinite(goalTarget) && goalTarget > 0
-                ? Math.round(goalTarget / 12)
-                : 0,
-          updatedAt: now,
-        },
-        onboarding: {
-          ...workspace.onboarding,
-          isCompleted: true,
-          allowDashboardWithIncomplete: allowIncomplete,
-          lastSavedAt: now,
-        },
-        accounts: nextAccounts,
-        incomeSources: nextIncomeSources,
-        budgets: nextBudgets,
-        savingsGoals: nextGoals,
-      };
-      await persistWorkspace(next);
-      setGlobalNemoState(allowIncomplete ? 'idle' : 'celebrating');
-    },
-    [workspace, persistWorkspace],
+    (allowIncomplete = false) =>
+      executeFinishOnboarding(coordinator, DEFAULT_DEPS, allowIncomplete),
+    [coordinator],
   );
 
-  const reopenOnboarding = useCallback(async () => {
-    if (!workspace) return;
-    await persistWorkspace({
-      ...workspace,
-      onboarding: {
-        ...workspace.onboarding,
-        isCompleted: false,
-      },
+  const completeRemoteOnboarding = useCallback(async () => {
+    const start = coordinator.getState();
+    if (!start.workspace || !start.session) return;
+    const now = new Date().toISOString();
+    const nextOnboarding = { ...start.workspace.onboarding, isCompleted: true, allowDashboardWithIncomplete: true, lastSavedAt: now };
+    if (start.session.mode === 'supabase') {
+      const supabase = getSupabaseClient();
+      if (!supabase) throw new Error('Authenticated profile persistence is unavailable.');
+      try {
+        await markOnboardingCompletedRow(supabase, start.session.userId, now);
+      } catch (error) {
+        coordinator.dispatch({ type: 'SET_SYNC_ERROR', epoch: start.authEpoch, error: error instanceof Error ? error.message : 'Unable to persist onboarding completion.' });
+        throw error;
+      }
+    } else if (start.session.mode === 'local') {
+      await defaultSaveLocalWorkspace({ ...start.workspace, onboarding: nextOnboarding });
+    }
+    coordinator.dispatch({
+      type: 'MUTATE_WORKSPACE',
+      epoch: start.authEpoch,
+      userId: start.session.userId,
+      updater: (prev) => ({
+        ...prev,
+        onboarding: nextOnboarding,
+      }),
+      nextGlobalNemoState: 'happy',
     });
-  }, [workspace, persistWorkspace]);
+  }, [coordinator]);
+
+  const reopenOnboarding = useCallback(
+    () =>
+      mutateProfileAndOnboarding(coordinator, DEFAULT_DEPS, (prev) => ({
+        profile: prev.profile,
+        onboarding: {
+          ...prev.onboarding,
+          isCompleted: false,
+        },
+      })),
+    [coordinator],
+  );
 
   const updateProfile = useCallback(
-    async (patch: Partial<UserProfile>) => {
-      if (!workspace) return;
-      const nextCountry = patch.country ?? workspace.profile.country;
-      const countryCfg = COUNTRIES[nextCountry];
-      await persistWorkspace({
-        ...workspace,
-        profile: {
-          ...workspace.profile,
-          ...patch,
-          country: nextCountry,
-          currency: patch.currency ?? (patch.country ? countryCfg.defaultCurrency : workspace.profile.currency),
-          locale: patch.locale ?? (patch.country ? countryCfg.defaultLocale : workspace.profile.locale),
-          updatedAt: new Date().toISOString(),
-        },
-      });
-    },
-    [workspace, persistWorkspace],
+    (patch: Partial<UserProfile>) =>
+      mutateProfileAndOnboarding(coordinator, DEFAULT_DEPS, (prev) => {
+        const nextCountry = patch.country ?? prev.profile.country;
+        const countryCfg = COUNTRIES[nextCountry];
+        return {
+          profile: {
+            ...prev.profile,
+            ...patch,
+            country: nextCountry,
+            currency:
+              patch.currency ??
+              (patch.country ? countryCfg.defaultCurrency : prev.profile.currency),
+            locale:
+              patch.locale ??
+              (patch.country ? countryCfg.defaultLocale : prev.profile.locale),
+            updatedAt: new Date().toISOString(),
+          },
+          onboarding: prev.onboarding,
+        };
+      }),
+    [coordinator],
   );
 
   const updateConsent = useCallback(
-    async (consentPatch: Partial<ConsentRecord>) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const merged: ConsentRecord = {
-        ...workspace.profile.consent,
-        ...consentPatch,
-        consentedAt: now,
-      };
-      await persistWorkspace({
-        ...workspace,
-        profile: {
-          ...workspace.profile,
-          consent: merged,
-          updatedAt: now,
-        },
-      });
-    },
-    [workspace, persistWorkspace],
+    (consentPatch: Partial<ConsentRecord>) =>
+      mutateProfileAndOnboarding(coordinator, DEFAULT_DEPS, (prev) =>
+        buildConsentPatchUpdate(prev, consentPatch),
+      ),
+    [coordinator],
   );
 
   const addBankAccount = useCallback(
-    async (input: Omit<BankAccount, 'id' | 'userId' | 'lastReconciledAt'>) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const item: BankAccount = {
-        ...input,
-        id: `acc-${Date.now()}`,
-        userId: workspace.profile.id,
-        lastReconciledAt: now,
-      };
-      await persistWorkspace({
-        ...workspace,
-        accounts: [item, ...workspace.accounts],
-      });
-    },
-    [workspace, persistWorkspace],
+    (input: Omit<BankAccount, 'id' | 'userId' | 'lastReconciledAt'>) =>
+      executeAddBankAccount(coordinator, DEFAULT_DEPS, input),
+    [coordinator],
   );
 
   const deleteBankAccount = useCallback(
-    async (id: string) => {
-      if (!workspace) return;
-      await persistWorkspace({
-        ...workspace,
-        accounts: workspace.accounts.filter((a) => a.id !== id),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string) => executeDeleteBankAccount(coordinator, DEFAULT_DEPS, id),
+    [coordinator],
   );
 
   const addIncomeSource = useCallback(
-    async (input: {
+    (input: {
       name: string;
       amount: number;
       frequency: IncomeFrequency;
       category: string;
-    }) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const item: IncomeSource = {
-        id: `inc-${Date.now()}`,
-        userId: workspace.profile.id,
-        name: input.name.trim(),
-        amount: input.amount,
-        currency: workspace.profile.currency,
-        frequency: input.frequency,
-        category: input.category,
-        isActive: true,
-        provenance: 'user_entered',
-        createdAt: now,
-        updatedAt: now,
-      };
-      await persistWorkspace({
-        ...workspace,
-        incomeSources: [item, ...workspace.incomeSources],
-      });
-      setGlobalNemoState('happy');
-    },
-    [workspace, persistWorkspace],
+    }) => executeAddIncomeSource(coordinator, DEFAULT_DEPS, input),
+    [coordinator],
   );
 
   const updateIncomeSource = useCallback(
-    async (id: string, patch: Partial<IncomeSource>) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      await persistWorkspace({
-        ...workspace,
-        incomeSources: workspace.incomeSources.map((s) =>
-          s.id === id ? { ...s, ...patch, updatedAt: now } : s,
-        ),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string, patch: Partial<IncomeSource>) =>
+      executeUpdateIncomeSource(coordinator, DEFAULT_DEPS, id, patch),
+    [coordinator],
   );
 
   const deleteIncomeSource = useCallback(
-    async (id: string) => {
-      if (!workspace) return;
-      await persistWorkspace({
-        ...workspace,
-        incomeSources: workspace.incomeSources.filter((s) => s.id !== id),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string) => executeDeleteIncomeSource(coordinator, DEFAULT_DEPS, id),
+    [coordinator],
   );
 
   const addTransaction = useCallback(
-    async (input: {
+    (input: {
       kind: TransactionKind;
+      transactionNature?: TransactionNature;
       amount: number;
       category: string;
       description: string;
       occurredAt: string;
+      postedAt?: string;
       merchant?: string;
+      accountId?: string;
+      destinationAccountId?: string;
+      savingsGoalId?: string;
       provenance?: Transaction['provenance'];
-    }) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const tx: Transaction = {
-        id: `tx-${Date.now()}`,
-        userId: workspace.profile.id,
-        kind: input.kind,
-        amount: input.amount,
-        currency: workspace.profile.currency,
-        category: input.category,
-        description: input.description.trim() || input.category,
-        merchant: input.merchant?.trim(),
-        occurredAt: input.occurredAt,
-        provenance: input.provenance ?? 'user_entered',
-        fingerprint: buildTransactionFingerprint(
-          input.occurredAt,
-          input.amount,
-          input.kind,
-          input.merchant || input.description || input.category,
-        ),
-        createdAt: now,
-        updatedAt: now,
-      };
-      await persistWorkspace({
-        ...workspace,
-        transactions: [tx, ...workspace.transactions].sort((a, b) =>
-          b.occurredAt.localeCompare(a.occurredAt),
-        ),
-      });
-      setGlobalNemoState('happy');
-    },
-    [workspace, persistWorkspace],
+    }) => executeAddTransaction(coordinator, DEFAULT_DEPS, input),
+    [coordinator],
   );
 
   const updateTransaction = useCallback(
-    async (id: string, patch: Partial<Transaction>) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      await persistWorkspace({
-        ...workspace,
-        transactions: workspace.transactions.map((t) =>
-          t.id === id ? { ...t, ...patch, updatedAt: now } : t,
-        ),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string, patch: Partial<Transaction>) =>
+      executeUpdateTransaction(coordinator, DEFAULT_DEPS, id, patch),
+    [coordinator],
   );
 
   const deleteTransaction = useCallback(
-    async (id: string) => {
-      if (!workspace) return;
-      await persistWorkspace({
-        ...workspace,
-        transactions: workspace.transactions.filter((t) => t.id !== id),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string) => executeDeleteTransaction(coordinator, DEFAULT_DEPS, id),
+    [coordinator],
   );
 
   const upsertBudget = useCallback(
-    async (input: {
+    (input: {
       id?: string;
       category: string;
       monthlyLimit: number;
       alertThresholdPct?: number;
-    }) => {
-      if (!workspace) return;
-      const now = new Date().toISOString();
-      const existing = workspace.budgets.find(
-        (b) =>
-          (input.id && b.id === input.id) ||
-          b.category.toLowerCase() === input.category.toLowerCase(),
-      );
-      const nextBudgets = existing
-        ? workspace.budgets.map((b) =>
-            b.id === existing.id
-              ? {
-                  ...b,
-                  category: input.category,
-                  monthlyLimit: input.monthlyLimit,
-                  alertThresholdPct: input.alertThresholdPct ?? b.alertThresholdPct,
-                  updatedAt: now,
-                }
-              : b,
-          )
-        : [
-            ...workspace.budgets,
-            {
-              id: `bud-${Date.now()}`,
-              userId: workspace.profile.id,
-              category: input.category,
-              monthlyLimit: input.monthlyLimit,
-              currency: workspace.profile.currency,
-              alertThresholdPct: input.alertThresholdPct ?? 80,
-              provenance: 'user_entered' as const,
-              createdAt: now,
-              updatedAt: now,
-            },
-          ];
-
-      await persistWorkspace({ ...workspace, budgets: nextBudgets });
-    },
-    [workspace, persistWorkspace],
+    }) => executeUpsertBudget(coordinator, DEFAULT_DEPS, input),
+    [coordinator],
   );
 
   const deleteBudget = useCallback(
-    async (id: string) => {
-      if (!workspace) return;
-      await persistWorkspace({
-        ...workspace,
-        budgets: workspace.budgets.filter((b) => b.id !== id),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string) => executeDeleteBudget(coordinator, DEFAULT_DEPS, id),
+    [coordinator],
   );
 
   const addSavingsGoal = useCallback(
-    async (input: {
+    (input: {
       title: string;
       targetAmount: number;
       currentAmount: number;
       targetDate: string;
-    }) => {
-      if (!workspace) return { achievedMilestone: false };
-      const now = new Date().toISOString();
-      const achieved = input.currentAmount >= input.targetAmount && input.targetAmount > 0;
-      const goal: SavingsGoal = {
-        id: `goal-${Date.now()}`,
-        userId: workspace.profile.id,
-        title: input.title.trim(),
-        targetAmount: input.targetAmount,
-        currentAmount: input.currentAmount,
-        targetDate: input.targetDate,
-        currency: workspace.profile.currency,
-        provenance: 'user_entered',
-        createdAt: now,
-        updatedAt: now,
-      };
-      await persistWorkspace({
-        ...workspace,
-        savingsGoals: [goal, ...workspace.savingsGoals],
-      });
-      if (achieved) setGlobalNemoState('celebrating');
-      return { achievedMilestone: achieved };
-    },
-    [workspace, persistWorkspace],
+    }) => executeAddSavingsGoal(coordinator, DEFAULT_DEPS, input),
+    [coordinator],
   );
 
   const contributeToGoal = useCallback(
-    async (goalId: string, amount: number) => {
-      if (!workspace || amount <= 0) return { achievedMilestone: false };
-      let achieved = false;
-      const now = new Date().toISOString();
-      const nextGoals = workspace.savingsGoals.map((g) => {
-        if (g.id !== goalId) return g;
-        const prevPct = g.targetAmount > 0 ? g.currentAmount / g.targetAmount : 0;
-        const nextAmt = g.currentAmount + amount;
-        const nextPct = g.targetAmount > 0 ? nextAmt / g.targetAmount : 0;
-        if ((prevPct < 1 && nextPct >= 1) || (prevPct < 0.5 && nextPct >= 0.5)) {
-          achieved = true;
-        }
-        return { ...g, currentAmount: nextAmt, updatedAt: now };
-      });
-      await persistWorkspace({ ...workspace, savingsGoals: nextGoals });
-      if (achieved) setGlobalNemoState('celebrating');
-      return { achievedMilestone: achieved };
-    },
-    [workspace, persistWorkspace],
+    (goalId: string, amount: number) =>
+      executeContributeToGoal(coordinator, DEFAULT_DEPS, goalId, amount),
+    [coordinator],
   );
 
   const deleteSavingsGoal = useCallback(
-    async (id: string) => {
-      if (!workspace) return;
-      await persistWorkspace({
-        ...workspace,
-        savingsGoals: workspace.savingsGoals.filter((g) => g.id !== id),
-      });
-    },
-    [workspace, persistWorkspace],
+    (id: string) => executeDeleteSavingsGoal(coordinator, DEFAULT_DEPS, id),
+    [coordinator],
   );
 
   const processStatementFile = useCallback(
@@ -980,263 +934,530 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
       bytes: Uint8Array,
       onProgress?: (pct: number, msg: string) => void,
     ): Promise<StatementJob> => {
-      if (!workspace) {
+      const start = coordinator.getState();
+      if (!start.workspace || !start.session) {
         throw new Error('Workspace not loaded');
       }
-      if (!workspace.profile.consent.statementParsing) {
+      if (!start.workspace.profile.consent.statementParsing) {
         throw new Error(
           'Statement parsing consent is disabled. Enable it in Profile → Privacy & Consent to process PDF statements.',
         );
       }
+      const epoch = start.authEpoch;
+      const userId = start.session.userId;
 
       let storagePath: string | undefined;
-      const supabase = getSupabaseClient();
-      if (supabase && session?.mode === 'supabase') {
-        storagePath = `${workspace.profile.id}/${Date.now()}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-        await supabase.storage
+      const supabase =
+        start.session.mode === 'supabase' ? getSupabaseClient() : null;
+      if (supabase) {
+        storagePath = `${userId}/${Date.now()}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        const { error: uploadErr } = await supabase.storage
           .from('bank-statements')
           .upload(storagePath, bytes, { contentType: 'application/pdf', upsert: false });
+        if (uploadErr) {
+          const msg = `Failed to upload PDF to private storage: ${uploadErr.message}`;
+          coordinator.dispatch({ type: 'SET_SYNC_ERROR', epoch, error: msg });
+          throw new Error(msg);
+        }
       }
 
       const job = await runStatementProcessingPipeline({
-        userId: workspace.profile.id,
+        userId,
         fileName,
         bytes,
-        country: workspace.profile.country,
-        currency: workspace.profile.currency,
-        existingTransactions: workspace.transactions,
+        country: start.workspace.profile.country,
+        currency: start.workspace.profile.currency,
+        existingTransactions: start.workspace.transactions,
         storagePath,
         onProgress: (upd) => onProgress?.(upd.progressPct, upd.message),
       });
 
-      await persistWorkspace({
-        ...workspace,
-        statementJobs: [job, ...workspace.statementJobs],
+      if (!coordinator.isEpochAndUserCurrent(epoch, userId)) {
+        return job;
+      }
+
+      if (!supabase) {
+        const latest = coordinator.getState().workspace;
+        if (latest) {
+          await defaultSaveLocalWorkspace({
+            ...latest,
+            statementJobs: [job, ...latest.statementJobs],
+          });
+        }
+      }
+
+      coordinator.dispatch({
+        type: 'MUTATE_WORKSPACE',
+        epoch,
+        userId,
+        updater: (prev) => ({
+          ...prev,
+          statementJobs: [job, ...prev.statementJobs],
+        }),
       });
       return job;
     },
-    [workspace, session, persistWorkspace],
+    [coordinator],
   );
 
   const updateStatementCandidate = useCallback(
     async (jobId: string, candidateId: string, patch: Partial<StatementCandidate>) => {
-      if (!workspace) return;
+      const start = coordinator.getState();
+      if (!start.workspace || !start.session) return;
+      const epoch = start.authEpoch;
+      const userId = start.session.userId;
       const now = new Date().toISOString();
-      const nextJobs = workspace.statementJobs.map((job) => {
-        if (job.id !== jobId) return job;
-        return {
-          ...job,
-          updatedAt: now,
-          candidates: job.candidates.map((c) =>
-            c.id === candidateId ? { ...c, ...patch } : c,
-          ),
-        };
+
+      const apply = (prev: UserWorkspaceData): UserWorkspaceData => ({
+        ...prev,
+        statementJobs: prev.statementJobs.map((job) =>
+          job.id === jobId
+            ? {
+                ...job,
+                updatedAt: now,
+                candidates: job.candidates.map((c) =>
+                  c.id === candidateId ? { ...c, ...patch } : c,
+                ),
+              }
+            : job,
+        ),
       });
-      await persistWorkspace({ ...workspace, statementJobs: nextJobs });
+
+      if (start.session.mode === 'local') {
+        await defaultSaveLocalWorkspace(apply(start.workspace));
+      }
+      coordinator.dispatch({
+        type: 'MUTATE_WORKSPACE',
+        epoch,
+        userId,
+        updater: apply,
+      });
     },
-    [workspace, persistWorkspace],
+    [coordinator],
   );
 
   const confirmStatementImport = useCallback(
-    async (jobId: string): Promise<number> => {
-      if (!workspace) return 0;
-      const job = workspace.statementJobs.find((j) => j.id === jobId);
-      if (!job) return 0;
-
-      const confirmedTxs = confirmStatementCandidates({
-        userId: workspace.profile.id,
-        job,
-        currency: workspace.profile.currency,
-      });
-
-      const now = new Date().toISOString();
-      const nextJobs = workspace.statementJobs.map((j) =>
-        j.id === jobId
-          ? { ...j, stage: 'completed' as const, progressPct: 100, updatedAt: now }
-          : j,
-      );
-
-      await persistWorkspace({
-        ...workspace,
-        transactions: [...confirmedTxs, ...workspace.transactions].sort((a, b) =>
-          b.occurredAt.localeCompare(a.occurredAt),
-        ),
-        statementJobs: nextJobs,
-      });
-
-      if (confirmedTxs.length > 0) setGlobalNemoState('happy');
-      return confirmedTxs.length;
-    },
-    [workspace, persistWorkspace],
+    (jobId: string) => executeConfirmStatementImport(coordinator, DEFAULT_DEPS, jobId),
+    [coordinator],
   );
 
   const sendNemoPrompt = useCallback(
-    async (prompt: string) => {
-      if (!workspace || !prompt.trim()) return;
-      const userId = workspace.profile.id;
+    async (prompt: string, options: { clientMessageId?: string } = {}) => {
+      const start = coordinator.getState();
+      if (!start.workspace || !start.session || !prompt.trim()) return;
+      const epoch = start.authEpoch;
+      const userId = start.session.userId;
+      const cleanPrompt = prompt.trim();
+      const existingMessage = options.clientMessageId
+        ? start.workspace.chatMessages.find((message) => message.id === options.clientMessageId)
+        : undefined;
+      const clientMessageId = options.clientMessageId ?? generateUuid();
+
       const userMsg: ChatMessage = {
-        id: `msg-u-${Date.now()}`,
+        id: clientMessageId,
         userId,
         role: 'user',
-        content: prompt.trim(),
+        content: existingMessage?.content ?? cleanPrompt,
+        deliveryStatus: 'pending',
+        deliveryError: undefined,
         createdAt: new Date().toISOString(),
       };
 
-      const withUser = {
-        ...workspace,
-        chatMessages: [...workspace.chatMessages, userMsg],
-      };
-      setWorkspace(withUser);
-      setGlobalNemoState('thinking');
-
-      const reply = await orchestrateNemoReply({
-        userPrompt: prompt.trim(),
-        snapshot: {
-          profile: workspace.profile,
-          accounts: workspace.accounts,
-          incomeSources: workspace.incomeSources,
-          transactions: workspace.transactions,
-          budgets: workspace.budgets,
-          savingsGoals: workspace.savingsGoals,
-          statementJobs: workspace.statementJobs,
-        },
-        history: withUser.chatMessages,
-        remoteEndpointUrl: getEdgeFunctionUrl('nemo-chat'),
-        accessToken: session?.accessToken,
-      });
-
-      const nemoMsg: ChatMessage = {
-        id: `msg-n-${Date.now() + 1}`,
+      coordinator.dispatch({
+        type: 'MUTATE_WORKSPACE',
+        epoch,
         userId,
-        role: 'nemo',
-        content: reply.replyText,
-        nemoState: reply.nemoState,
-        followUpSuggestions: reply.followUpSuggestions,
-        proposal: reply.proposal,
-        groundedFacts: reply.groundedFacts,
-        createdAt: new Date().toISOString(),
-      };
-
-      setGlobalNemoState(reply.nemoState);
-      await persistWorkspace({
-        ...withUser,
-        chatMessages: [...withUser.chatMessages, nemoMsg],
+        updater: (prev) => ({
+          ...prev,
+          chatMessages: existingMessage
+            ? prev.chatMessages.map((message) =>
+                message.id === clientMessageId
+                  ? { ...message, deliveryStatus: 'pending' as const, deliveryError: undefined }
+                  : message,
+              )
+            : [...prev.chatMessages, userMsg],
+        }),
+        nextGlobalNemoState: 'thinking',
       });
+
+      try {
+        const supabase = getSupabaseClient();
+        if (start.session.mode === 'supabase' && supabase) {
+          try {
+            await insertAiMessageRow(supabase, userMsg);
+          } catch (err) {
+            coordinator.dispatch({
+              type: 'SET_SYNC_ERROR',
+              epoch,
+              error:
+                err instanceof Error
+                  ? `Message sync warning: ${err.message}`
+                  : 'Could not sync your message to Supabase.',
+            });
+          }
+          if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+        }
+
+        const currentAfterUser = coordinator.getState();
+        const snapshotSource = currentAfterUser.workspace ?? start.workspace;
+        if (start.session.mode === 'supabase' && isAgentBackendConfigured()) {
+          const currentSession = currentAfterUser.session;
+          const refreshSession = async (expiredToken: string) => {
+            const client = getSupabaseClient();
+            if (!client || currentSession?.mode !== 'supabase') return null;
+            try {
+              const refreshed = await client.auth.refreshSession();
+              const refreshedSession = refreshed.data.session;
+              if (refreshed.error || !refreshedSession?.user || refreshedSession.user.id !== userId) return null;
+              coordinator.dispatch({ type: 'TOKEN_REFRESHED', userId, accessToken: refreshedSession.access_token });
+              return { accessToken: refreshedSession.access_token, userId };
+            } catch {
+              return null;
+            }
+          };
+          const remote = await postAgentTurn({
+            threadId: 'default',
+            action: 'turn',
+            clientMessageId,
+            message: userMsg.content,
+            mode: 'companion',
+          }, currentSession?.accessToken ?? '', { expectedUserId: userId, refreshSession });
+          if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+          const nemoMsg: ChatMessage = {
+            id: remote.assistantMessageId ?? generateUuid(), userId, role: 'nemo', content: remote.replyText,
+            nemoState: remote.nemoState, followUpSuggestions: remote.followUpSuggestions,
+            proposal: remote.pendingProposal, groundedFacts: remote.groundedFacts, deliveryStatus: 'sent', createdAt: new Date().toISOString(),
+          };
+          coordinator.dispatch({
+            type: 'MUTATE_WORKSPACE',
+            epoch,
+            userId,
+            updater: (prev) => {
+              const updated = prev.chatMessages.map((message) =>
+                message.id === clientMessageId
+                  ? { ...message, deliveryStatus: 'sent' as const, deliveryError: undefined }
+                  : message,
+              );
+              return {
+                ...prev,
+                chatMessages: updated.some((message) => message.id === nemoMsg.id)
+                  ? updated
+                  : [...updated, nemoMsg],
+              };
+            },
+            nextGlobalNemoState: remote.nemoState,
+          });
+          return;
+        }
+        const reply = await orchestrateNemoReply({
+          userPrompt: userMsg.content,
+          snapshot: {
+            profile: snapshotSource.profile,
+            accounts: snapshotSource.accounts,
+            incomeSources: snapshotSource.incomeSources,
+            transactions: snapshotSource.transactions,
+            budgets: snapshotSource.budgets,
+            savingsGoals: snapshotSource.savingsGoals,
+            statementJobs: snapshotSource.statementJobs,
+          },
+          history: snapshotSource.chatMessages,
+          remoteEndpointUrl: getEdgeFunctionUrl('nemo-chat'),
+          accessToken: currentAfterUser.session?.accessToken,
+        });
+
+        if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+
+        const nemoMsg: ChatMessage = {
+          id: generateUuid(),
+          userId,
+          role: 'nemo',
+          content: reply.replyText,
+          nemoState: reply.nemoState,
+          followUpSuggestions: reply.followUpSuggestions,
+          proposal: reply.proposal,
+          groundedFacts: reply.groundedFacts,
+          createdAt: new Date().toISOString(),
+          deliveryStatus: 'sent',
+        };
+
+        if (coordinator.getState().session?.mode === 'local') {
+          const latest = coordinator.getState().workspace;
+          if (latest) {
+            await defaultSaveLocalWorkspace({
+              ...latest,
+              chatMessages: [...latest.chatMessages, nemoMsg],
+            });
+          }
+        } else if (coordinator.getState().session?.mode === 'supabase' && supabase) {
+          try {
+            await insertAiMessageRow(supabase, nemoMsg);
+          } catch (err) {
+            coordinator.dispatch({
+              type: 'SET_SYNC_ERROR',
+              epoch,
+              error:
+                err instanceof Error
+                  ? `Reply sync warning: ${err.message}`
+                  : 'Could not sync Nemo reply to Supabase.',
+            });
+          }
+          if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+        }
+
+        coordinator.dispatch({
+          type: 'MUTATE_WORKSPACE',
+          epoch,
+          userId,
+          updater: (prev) => {
+            const updated = prev.chatMessages.map((message) =>
+              message.id === clientMessageId
+                ? { ...message, deliveryStatus: 'sent' as const, deliveryError: undefined }
+                : message,
+            );
+            return {
+              ...prev,
+              chatMessages: updated.some((message) => message.id === nemoMsg.id)
+                ? updated
+                : [...updated, nemoMsg],
+            };
+          },
+          nextGlobalNemoState: reply.nemoState,
+        });
+      } catch (error) {
+        if (coordinator.isEpochAndUserCurrent(epoch, userId)) {
+          const message = error instanceof AgentTurnError ? error.message : error instanceof Error ? error.message : 'Nemo could not complete that request.';
+          coordinator.dispatch({
+            type: 'MUTATE_WORKSPACE',
+            epoch,
+            userId,
+            updater: (prev) => ({
+              ...prev,
+              chatMessages: prev.chatMessages.map((item) =>
+                item.id === clientMessageId
+                  ? { ...item, deliveryStatus: error instanceof AgentTurnError && error.kind === 'timeout' ? 'processing_unknown' as const : 'failed' as const, deliveryError: message }
+                  : item,
+              ),
+            }),
+          });
+        }
+        throw error;
+      }
     },
-    [workspace, session, persistWorkspace],
+    [coordinator],
   );
 
   const confirmProposal = useCallback(
     async (messageId: string, proposal: PendingMutationProposal) => {
-      if (!workspace || proposal.status !== 'pending_confirmation') return;
-
-      const now = new Date().toISOString();
-      const next = { ...workspace };
-
-      if (proposal.type === 'create_expense' || proposal.type === 'create_income') {
-        const kind: TransactionKind = proposal.type === 'create_income' ? 'income' : 'expense';
-        const amount = Number(proposal.payload.amount ?? 0);
-        const category = String(proposal.payload.category ?? 'Other');
-        const description = String(proposal.payload.description ?? category);
-        const occurredAt = String(proposal.payload.occurredAt ?? now.slice(0, 10));
-
-        if (amount > 0) {
-          const tx: Transaction = {
-            id: `tx-ai-${Date.now()}`,
-            userId: workspace.profile.id,
-            kind,
-            amount,
-            currency: workspace.profile.currency,
-            category,
-            description,
-            occurredAt,
-            provenance: 'user_entered',
-            fingerprint: buildTransactionFingerprint(occurredAt, amount, kind, description),
-            createdAt: now,
-            updatedAt: now,
-          };
-          next.transactions = [tx, ...workspace.transactions].sort((a, b) =>
-            b.occurredAt.localeCompare(a.occurredAt),
-          );
+      const start = coordinator.getState();
+      if (start.session?.mode === 'supabase' && isAgentBackendConfigured()) {
+        const userId = start.session.userId;
+        const epoch = start.authEpoch;
+        const refreshSession = async () => {
+          const before = coordinator.getState();
+          if (
+            before.authEpoch !== epoch ||
+            before.session?.mode !== 'supabase' ||
+            before.session.userId !== userId
+          ) return null;
+          const client = getSupabaseClient();
+          if (!client) return null;
+          try {
+            const refreshed = await client.auth.refreshSession();
+            const refreshedSession = refreshed.data.session;
+            const current = coordinator.getState();
+            if (
+              refreshed.error ||
+              !refreshedSession?.user ||
+              refreshedSession.user.id !== userId ||
+              current.authEpoch !== epoch ||
+              current.session?.mode !== 'supabase' ||
+              current.session.userId !== userId
+            ) return null;
+            coordinator.dispatch({ type: 'TOKEN_REFRESHED', userId, accessToken: refreshedSession.access_token });
+            return { accessToken: refreshedSession.access_token, userId };
+          } catch {
+            return null;
+          }
+        };
+        const expectedVersion = proposal.version ?? 1;
+        const request = {
+          threadId: 'default', action: 'approve_proposal' as const,
+          clientMessageId: `proposal-approval:${messageId}:${expectedVersion}`,
+          message: 'Confirm proposal', mode: 'companion' as const,
+          approval: { messageId, proposalId: proposal.id, expectedVersion },
+        };
+        let response;
+        try {
+          response = await postAgentTurn(request, start.session.accessToken ?? '', { expectedUserId: userId, refreshSession });
+        } catch (error) {
+          if (!(error instanceof AgentTurnError) || (error.kind !== 'timeout' && error.kind !== 'network')) throw error;
+          const outcome = await getProposalOutcome({ messageId, proposalId: proposal.id, expectedVersion }, coordinator.getState().session?.accessToken ?? start.session.accessToken ?? '', { expectedUserId: userId, refreshSession });
+          if (outcome.status !== 'confirmed') throw new Error(outcome.reason ?? 'The action outcome is still being checked. Nothing was retried.');
+          response = { executionOutcome: 'already_confirmed' as const, nemoState: 'happy' as const };
         }
-      } else if (proposal.type === 'contribute_savings_goal') {
-        const goalId = String(proposal.payload.goalId ?? '');
-        const amount = Number(proposal.payload.amount ?? 0);
-        if (goalId && amount > 0) {
-          next.savingsGoals = workspace.savingsGoals.map((g) =>
-            g.id === goalId ? { ...g, currentAmount: g.currentAmount + amount, updatedAt: now } : g,
-          );
+        if (!coordinator.isEpochAndUserCurrent(epoch, userId)) {
+          throw new AgentTurnError('authentication', 'Your session changed before this approval completed. Please review the proposal again.', false);
         }
+        if (response.executionOutcome !== 'confirmed' && response.executionOutcome !== 'already_confirmed') {
+          throw new Error('The server did not confirm this financial action. Nothing was marked as executed.');
+        }
+        coordinator.dispatch({ type: 'MUTATE_WORKSPACE', epoch, userId, updater: (prev) => ({ ...prev, chatMessages: prev.chatMessages.map((msg) => msg.id === messageId && msg.proposal ? { ...msg, proposal: { ...msg.proposal, status: 'confirmed' as const } } : msg) }), nextGlobalNemoState: response.nemoState });
+        const refreshed = await runEpochGuardedHydration(coordinator, DEFAULT_DEPS, {
+          epoch,
+          userId,
+          email: start.session.email,
+        });
+        return { outcome: response.executionOutcome, refreshPending: !refreshed };
       }
-
-      next.chatMessages = workspace.chatMessages.map((m) =>
-        m.id === messageId && m.proposal
-          ? { ...m, proposal: { ...m.proposal, status: 'confirmed' as const } }
-          : m,
-      );
-      next.chatMessages = [
-        ...next.chatMessages,
-        {
-          id: `msg-sys-${Date.now()}`,
-          userId: workspace.profile.id,
-          role: 'nemo',
-          content: `Confirmed and saved: ${proposal.summary}. Your dashboard and budgets are updated.`,
-          nemoState: 'happy',
-          createdAt: now,
-        },
-      ];
-
-      setGlobalNemoState('happy');
-      await persistWorkspace(next);
+      await executeConfirmProposal(coordinator, DEFAULT_DEPS, messageId, proposal);
+      return { outcome: 'confirmed' as const, refreshPending: false };
     },
-    [workspace, persistWorkspace],
+    [coordinator],
   );
 
   const cancelProposal = useCallback(
     async (messageId: string) => {
-      if (!workspace) return;
+      const start = coordinator.getState();
+      if (!start.workspace || !start.session) return;
+      const epoch = start.authEpoch;
+      const userId = start.session.userId;
       const now = new Date().toISOString();
-      const nextMessages = workspace.chatMessages.map((m) =>
-        m.id === messageId && m.proposal
-          ? { ...m.proposal && m, proposal: { ...m.proposal, status: 'cancelled' as const } }
-          : m,
-      );
-      await persistWorkspace({
-        ...workspace,
+      const cancelMsg: ChatMessage = {
+        id: generateUuid(),
+        userId,
+        role: 'nemo',
+        content: 'Got it — nothing was changed.',
+        nemoState: 'idle',
+        createdAt: now,
+      };
+      const targetMsg = start.workspace.chatMessages.find((m) => m.id === messageId);
+
+      const apply = (prev: UserWorkspaceData): UserWorkspaceData => ({
+        ...prev,
         chatMessages: [
-          ...nextMessages,
-          {
-            id: `msg-cancel-${Date.now()}`,
-            userId: workspace.profile.id,
-            role: 'nemo',
-            content: 'Got it — nothing was changed.',
-            nemoState: 'idle',
-            createdAt: now,
-          },
+          ...prev.chatMessages.map((m) =>
+            m.id === messageId && m.proposal
+              ? { ...m, proposal: { ...m.proposal, status: 'cancelled' as const } }
+              : m,
+          ),
+          cancelMsg,
         ],
       });
+
+      const supabase = getSupabaseClient();
+      if (start.session.mode === 'supabase' && isAgentBackendConfigured() && targetMsg?.proposal) {
+        const expectedVersion = targetMsg.proposal.version ?? 1;
+        const refreshSession = async () => {
+          const before = coordinator.getState();
+          if (
+            before.authEpoch !== epoch ||
+            before.session?.mode !== 'supabase' ||
+            before.session.userId !== userId
+          ) return null;
+          if (!supabase) return null;
+          try {
+            const refreshed = await supabase.auth.refreshSession();
+            const refreshedSession = refreshed.data.session;
+            const current = coordinator.getState();
+            if (
+              refreshed.error ||
+              !refreshedSession?.user ||
+              refreshedSession.user.id !== userId ||
+              current.authEpoch !== epoch ||
+              current.session?.mode !== 'supabase' ||
+              current.session.userId !== userId
+            ) return null;
+            coordinator.dispatch({ type: 'TOKEN_REFRESHED', userId, accessToken: refreshedSession.access_token });
+            return { accessToken: refreshedSession.access_token, userId };
+          } catch {
+            return null;
+          }
+        };
+        let response;
+        try {
+          response = await postAgentTurn({
+            threadId: 'default', action: 'reject_proposal',
+            clientMessageId: `proposal-cancellation:${messageId}:${expectedVersion}`,
+            message: 'Cancel proposal', mode: 'companion',
+            approval: { messageId, proposalId: targetMsg.proposal.id, expectedVersion },
+          }, start.session.accessToken ?? '', { expectedUserId: userId, refreshSession });
+        } catch (error) {
+          if (!(error instanceof AgentTurnError) || (error.kind !== 'timeout' && error.kind !== 'network')) throw error;
+          const outcome = await getProposalOutcome({ messageId, proposalId: targetMsg.proposal.id, expectedVersion }, coordinator.getState().session?.accessToken ?? start.session.accessToken ?? '', { expectedUserId: userId, refreshSession });
+          if (outcome.status === 'rejected') {
+            response = { nemoState: 'idle' as const };
+          } else if (outcome.status === 'confirmed') {
+            if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+            coordinator.dispatch({ type: 'MUTATE_WORKSPACE', epoch, userId, updater: (prev) => ({ ...prev, chatMessages: prev.chatMessages.map((msg) => msg.id === messageId && msg.proposal ? { ...msg, proposal: { ...msg.proposal, status: 'confirmed' as const } } : msg) }) });
+            await runEpochGuardedHydration(coordinator, DEFAULT_DEPS, { epoch, userId, email: start.session.email });
+            return;
+          } else {
+            throw new Error(outcome.reason ?? 'The rejection outcome is still being checked. Nothing was retried.');
+          }
+        }
+        if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+        coordinator.dispatch({ type: 'MUTATE_WORKSPACE', epoch, userId, updater: apply, nextGlobalNemoState: response.nemoState });
+        return;
+      }
+      if (start.session.mode === 'local') {
+        await defaultSaveLocalWorkspace(apply(start.workspace));
+      } else if (start.session.mode === 'supabase' && supabase) {
+        if (targetMsg?.proposal) {
+          await updateAiMessageProposalRow(supabase, userId, messageId, {
+            ...targetMsg.proposal,
+            status: 'cancelled',
+          });
+        }
+        await insertAiMessageRow(supabase, cancelMsg);
+        if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+      }
+      coordinator.dispatch({
+        type: 'MUTATE_WORKSPACE',
+        epoch,
+        userId,
+        updater: apply,
+      });
     },
-    [workspace, persistWorkspace],
+    [coordinator],
   );
 
   const clearChatHistory = useCallback(async () => {
-    if (!workspace) return;
+    const start = coordinator.getState();
+    if (!start.workspace || !start.session) return;
+    const epoch = start.authEpoch;
+    const userId = start.session.userId;
     const now = new Date().toISOString();
-    await persistWorkspace({
-      ...workspace,
-      chatMessages: [
-        {
-          id: `msg-fresh-${Date.now()}`,
-          userId: workspace.profile.id,
-          role: 'nemo',
-          content: 'Fresh conversation started. Your financial records are intact — what would you like to review?',
-          nemoState: 'idle',
-          followUpSuggestions: ['How much is Available-to-Spend?', 'Check my budgets'],
-          createdAt: now,
-        },
-      ],
+    const freshMsg: ChatMessage = {
+      id: generateUuid(),
+      userId,
+      role: 'nemo',
+      content:
+        'Fresh conversation started. Your financial records are intact — what would you like to review?',
+      nemoState: 'idle',
+      followUpSuggestions: ['How much is Available-to-Spend?', 'Check my budgets'],
+      createdAt: now,
+    };
+
+    const apply = (prev: UserWorkspaceData): UserWorkspaceData => ({
+      ...prev,
+      chatMessages: [freshMsg],
     });
-  }, [workspace, persistWorkspace]);
+
+    const supabase = getSupabaseClient();
+    if (start.session.mode === 'local') {
+      await defaultSaveLocalWorkspace(apply(start.workspace));
+    } else if (start.session.mode === 'supabase' && supabase) {
+      await deleteUserAiMessages(supabase, userId);
+      await insertAiMessageRow(supabase, freshMsg);
+      if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
+    }
+    coordinator.dispatch({
+      type: 'MUTATE_WORKSPACE',
+      epoch,
+      userId,
+      updater: apply,
+    });
+  }, [coordinator]);
 
   const derived = useMemo(() => {
     if (!workspace) {
@@ -1270,6 +1491,7 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
         workspace.transactions,
         period.startIso,
         period.endIso,
+        workspace.profile.currency,
       ),
       insights: generatePersonalizedInsights(snapshot),
       currentPeriodLabel: period.label,
@@ -1281,6 +1503,21 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
     session,
     workspace,
     isSupabaseMode: isSupabaseConfigured && session?.mode === 'supabase',
+    syncError,
+    workspaceSnapshotStatus,
+    lastSuccessfulSyncAt,
+    transactionDrafts,
+    nemoMessageDrafts,
+    saveTransactionDraft,
+    restoreTransactionDraft: (draftId) => transitionTransactionDraft(draftId, 'restore'),
+    submitTransactionDraft: (draftId) => transitionTransactionDraft(draftId, 'submit'),
+    discardTransactionDraft: (draftId) => transitionTransactionDraft(draftId, 'discard'),
+    saveNemoMessageDraft,
+    restoreNemoMessageDraft: (draftId) => transitionNemoMessageDraft(draftId, 'restore'),
+    submitNemoMessageDraft: (draftId) => transitionNemoMessageDraft(draftId, 'submit'),
+    discardNemoMessageDraft: (draftId) => transitionNemoMessageDraft(draftId, 'discard'),
+    clearSyncError,
+    retrySupabaseSync,
     activeTab,
     setActiveTab,
     globalNemoState,
@@ -1294,6 +1531,7 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
     markOnboardingStep,
     goToOnboardingStep,
     finishOnboarding,
+    completeRemoteOnboarding,
     reopenOnboarding,
     updateProfile,
     updateConsent,
@@ -1319,7 +1557,9 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
     clearChatHistory,
   };
 
-  return <NemoStoreContext.Provider value={value}>{children}</NemoStoreContext.Provider>;
+  return (
+    <NemoStoreContext.Provider value={value}>{children}</NemoStoreContext.Provider>
+  );
 }
 
 export function useNemoStore(): NemoContextValue {

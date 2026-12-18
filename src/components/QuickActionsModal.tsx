@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,12 +12,14 @@ import {
 } from 'react-native';
 import { PrimaryButton, StateBanner, triggerCalmHaptic } from './DesignPrimitives';
 import { NemoCharacter } from './NemoCharacter';
-import { COUNTRIES, getFrequencyLabel } from '../services/globalisation/locale';
+import { validateTransactionDomainRules } from '../services/finance/financeEngine';
+import { COUNTRIES, formatMoney, getFrequencyLabel } from '../services/globalisation/locale';
 import { useNemoStore } from '../store/NemoStoreContext';
 import { useTheme } from '../theme/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { IncomeFrequency } from '../types/domain';
 
-type QuickMode = 'menu' | 'expense' | 'income';
+export type QuickMode = 'menu' | 'expense' | 'income' | 'transfer';
 
 const FREQUENCIES: IncomeFrequency[] = [
   'monthly',
@@ -28,12 +32,15 @@ const FREQUENCIES: IncomeFrequency[] = [
 
 export function QuickActionsModal({
   visible,
+  initialMode = 'menu',
   onClose,
 }: {
   visible: boolean;
+  initialMode?: QuickMode;
   onClose: () => void;
 }) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const {
     workspace,
     addTransaction,
@@ -41,17 +48,39 @@ export function QuickActionsModal({
     setActiveTab,
   } = useNemoStore();
 
-  const [mode, setMode] = useState<QuickMode>('menu');
+  const [mode, setMode] = useState<QuickMode>(initialMode);
   const [amount, setAmount] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState('');
   const [frequency, setFrequency] = useState<IncomeFrequency>('monthly');
+  const [accountId, setAccountId] = useState<string>('');
+  const [destinationAccountId, setDestinationAccountId] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!visible || !workspace) return;
+    const countryCfg = COUNTRIES[workspace.profile.country] ?? COUNTRIES.IN;
+    setMode(initialMode);
+    setAmount('');
+    setDescription('');
+    setError(null);
+    setCategory(
+      initialMode === 'income'
+        ? countryCfg.incomeCategories[0]
+        : initialMode === 'transfer'
+          ? 'Transfer'
+          : countryCfg.expenseCategories[0],
+    );
+    const accs = workspace.accounts;
+    setAccountId(accs[0]?.id ?? '');
+    setDestinationAccountId(accs[1]?.id ?? accs[0]?.id ?? '');
+  }, [visible, initialMode, workspace]);
 
   if (!workspace) return null;
 
   const countryCfg = COUNTRIES[workspace.profile.country] ?? COUNTRIES.IN;
+  const accounts = workspace.accounts;
   const categories =
     mode === 'income' ? countryCfg.incomeCategories : countryCfg.expenseCategories;
 
@@ -75,13 +104,44 @@ export function QuickActionsModal({
     setError(null);
     try {
       const todayIso = new Date().toISOString().slice(0, 10);
-      if (mode === 'expense') {
+      if (mode === 'transfer') {
+        if (accounts.length < 2) {
+          throw new Error('Add at least two accounts in Plan before recording an internal transfer.');
+        }
+        if (!accountId || !destinationAccountId) {
+          throw new Error('Select both a source and destination account.');
+        }
+        validateTransactionDomainRules(
+          {
+            kind: 'expense',
+            transactionNature: 'internal_transfer',
+            amount: parsed,
+            currency: workspace.profile.currency,
+            accountId,
+            destinationAccountId,
+          },
+          accounts,
+          workspace.transactions,
+        );
         await addTransaction({
           kind: 'expense',
+          transactionNature: 'internal_transfer',
+          amount: parsed,
+          category: 'Transfer',
+          description: description.trim() || 'Internal transfer',
+          occurredAt: todayIso,
+          accountId,
+          destinationAccountId,
+        });
+      } else if (mode === 'expense') {
+        await addTransaction({
+          kind: 'expense',
+          transactionNature: 'standard',
           amount: parsed,
           category: chosenCat,
           description: description.trim() || chosenCat,
           occurredAt: todayIso,
+          accountId: accountId || undefined,
         });
       } else if (mode === 'income') {
         await addIncomeSource({
@@ -92,14 +152,18 @@ export function QuickActionsModal({
         });
         await addTransaction({
           kind: 'income',
+          transactionNature: 'standard',
           amount: parsed,
           category: chosenCat,
           description: description.trim() || chosenCat,
           occurredAt: todayIso,
+          accountId: accountId || undefined,
         });
       }
       triggerCalmHaptic('success');
       resetAndClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save entry.');
     } finally {
       setSaving(false);
     }
@@ -107,7 +171,10 @@ export function QuickActionsModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={resetAndClose}>
-      <View style={styles.backdrop}>
+      <KeyboardAvoidingView
+        style={[styles.backdrop, { paddingBottom: Math.max(16, insets.bottom) }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
         <Pressable style={StyleSheet.absoluteFill} onPress={resetAndClose} />
         <View
           style={[
@@ -142,6 +209,14 @@ export function QuickActionsModal({
                 }}
               />
               <PrimaryButton
+                title="Transfer Between Accounts"
+                variant="secondary"
+                onPress={() => {
+                  setCategory('Transfer');
+                  setMode('transfer');
+                }}
+              />
+              <PrimaryButton
                 title="Ask Nemo"
                 variant="ghost"
                 onPress={() => {
@@ -152,11 +227,32 @@ export function QuickActionsModal({
               <PrimaryButton title="Close" variant="ghost" onPress={resetAndClose} />
             </View>
           ) : (
-            <ScrollView contentContainerStyle={styles.formStack}>
+            <ScrollView
+              contentContainerStyle={styles.formStack}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+            >
               <Text style={theme.typography.h2}>
-                {mode === 'expense' ? 'Add Expense' : 'Add Income'}
+                {mode === 'expense'
+                  ? 'Add Expense'
+                  : mode === 'income'
+                    ? 'Add Income'
+                    : 'Internal Transfer'}
               </Text>
-              {error ? <StateBanner kind="error" title="Invalid entry" message={error} /> : null}
+              {error ? <StateBanner kind="error" title="Check entry" message={error} /> : null}
+
+              {mode === 'transfer' && accounts.length < 2 ? (
+                <StateBanner
+                  kind="attention"
+                  title="Two accounts needed"
+                  message="Add at least two accounts in Plan → Accounts & Income to transfer between them."
+                  actionLabel="Open Plan"
+                  onAction={() => {
+                    resetAndClose();
+                    setActiveTab('Plan');
+                  }}
+                />
+              ) : null}
 
               <Text style={theme.typography.label}>
                 AMOUNT ({workspace.profile.currency})
@@ -183,7 +279,13 @@ export function QuickActionsModal({
               <TextInput
                 value={description}
                 onChangeText={setDescription}
-                placeholder={mode === 'expense' ? 'e.g. Groceries, metro card' : 'e.g. Monthly salary'}
+                placeholder={
+                  mode === 'expense'
+                    ? 'e.g. Groceries, metro card'
+                    : mode === 'income'
+                      ? 'e.g. Monthly salary'
+                      : 'e.g. Move to savings'
+                }
                 placeholderTextColor={theme.colors.textMuted}
                 style={[
                   styles.input,
@@ -196,43 +298,200 @@ export function QuickActionsModal({
                 ]}
               />
 
-              <Text style={theme.typography.label}>CATEGORY</Text>
-              <View style={styles.chipWrap}>
-                {categories.map((cat) => {
-                  const active = (category || categories[0]) === cat;
-                  return (
-                    <Pressable
-                      key={cat}
-                      onPress={() => setCategory(cat)}
-                      style={[
-                        styles.chip,
-                        {
-                          backgroundColor: active
-                            ? theme.colors.primaryTint
-                            : theme.colors.background,
-                          borderColor: active
-                            ? theme.colors.primary
-                            : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          theme.typography.caption,
-                          {
-                            color: active
-                              ? theme.colors.primary
-                              : theme.colors.textSecondary,
-                            fontWeight: active ? '700' : '400',
-                          },
-                        ]}
-                      >
-                        {cat}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
+              {mode === 'transfer' && accounts.length > 0 ? (
+                <>
+                  <Text style={theme.typography.label}>FROM ACCOUNT</Text>
+                  <View style={styles.chipWrap}>
+                    {accounts.map((acc) => {
+                      const active = accountId === acc.id;
+                      return (
+                        <Pressable
+                          key={`src-${acc.id}`}
+                          onPress={() => setAccountId(acc.id)}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: active
+                                ? theme.colors.primaryTint
+                                : theme.colors.background,
+                              borderColor: active
+                                ? theme.colors.primary
+                                : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              theme.typography.caption,
+                              {
+                                color: active
+                                  ? theme.colors.primary
+                                  : theme.colors.textSecondary,
+                                fontWeight: active ? '700' : '400',
+                              },
+                            ]}
+                          >
+                            {acc.name} ({formatMoney(acc.actualBalance, acc.currency, workspace.profile.locale)})
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  <Text style={theme.typography.label}>TO ACCOUNT</Text>
+                  <View style={styles.chipWrap}>
+                    {accounts.map((acc) => {
+                      const active = destinationAccountId === acc.id;
+                      return (
+                        <Pressable
+                          key={`dst-${acc.id}`}
+                          onPress={() => setDestinationAccountId(acc.id)}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: active
+                                ? theme.colors.primaryTint
+                                : theme.colors.background,
+                              borderColor: active
+                                ? theme.colors.primary
+                                : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              theme.typography.caption,
+                              {
+                                color: active
+                                  ? theme.colors.primary
+                                  : theme.colors.textSecondary,
+                                fontWeight: active ? '700' : '400',
+                              },
+                            ]}
+                          >
+                            {acc.name} ({acc.currency})
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </>
+              ) : null}
+
+              {mode !== 'transfer' ? (
+                <>
+                  <Text style={theme.typography.label}>CATEGORY</Text>
+                  <View style={styles.chipWrap}>
+                    {categories.map((cat) => {
+                      const active = (category || categories[0]) === cat;
+                      return (
+                        <Pressable
+                          key={cat}
+                          onPress={() => setCategory(cat)}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: active
+                                ? theme.colors.primaryTint
+                                : theme.colors.background,
+                              borderColor: active
+                                ? theme.colors.primary
+                                : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              theme.typography.caption,
+                              {
+                                color: active
+                                  ? theme.colors.primary
+                                  : theme.colors.textSecondary,
+                                fontWeight: active ? '700' : '400',
+                              },
+                            ]}
+                          >
+                            {cat}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {accounts.length > 0 ? (
+                    <>
+                      <Text style={theme.typography.label}>ACCOUNT (OPTIONAL)</Text>
+                      <View style={styles.chipWrap}>
+                        <Pressable
+                          onPress={() => setAccountId('')}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor:
+                                accountId === ''
+                                  ? theme.colors.primaryTint
+                                  : theme.colors.background,
+                              borderColor:
+                                accountId === ''
+                                  ? theme.colors.primary
+                                  : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              theme.typography.caption,
+                              {
+                                color:
+                                  accountId === ''
+                                    ? theme.colors.primary
+                                    : theme.colors.textSecondary,
+                                fontWeight: accountId === '' ? '700' : '400',
+                              },
+                            ]}
+                          >
+                            None
+                          </Text>
+                        </Pressable>
+                        {accounts.map((acc) => {
+                          const active = accountId === acc.id;
+                          return (
+                            <Pressable
+                              key={`acc-${acc.id}`}
+                              onPress={() => setAccountId(acc.id)}
+                              style={[
+                                styles.chip,
+                                {
+                                  backgroundColor: active
+                                    ? theme.colors.primaryTint
+                                    : theme.colors.background,
+                                  borderColor: active
+                                    ? theme.colors.primary
+                                    : theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  theme.typography.caption,
+                                  {
+                                    color: active
+                                      ? theme.colors.primary
+                                      : theme.colors.textSecondary,
+                                    fontWeight: active ? '700' : '400',
+                                  },
+                                ]}
+                              >
+                                {acc.name}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </>
+                  ) : null}
+                </>
+              ) : null}
 
               {mode === 'income' ? (
                 <>
@@ -280,20 +539,30 @@ export function QuickActionsModal({
                 <PrimaryButton
                   title="Back"
                   variant="ghost"
-                  onPress={() => setMode('menu')}
+                  onPress={() => {
+                    setError(null);
+                    setMode('menu');
+                  }}
                   style={{ flex: 1 }}
                 />
                 <PrimaryButton
-                  title={mode === 'expense' ? 'Save Expense' : 'Save Income'}
+                  title={
+                    mode === 'expense'
+                      ? 'Save Expense'
+                      : mode === 'income'
+                        ? 'Save Income'
+                        : 'Save Transfer'
+                  }
                   onPress={handleSave}
                   loading={saving}
+                  disabled={mode === 'transfer' && accounts.length < 2}
                   style={{ flex: 1 }}
                 />
               </View>
             </ScrollView>
           )}
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -308,7 +577,7 @@ const styles = StyleSheet.create({
   sheet: {
     borderWidth: 1,
     padding: 20,
-    maxHeight: '85%',
+    maxHeight: '90%',
     maxWidth: 520,
     width: '100%',
     alignSelf: 'center',

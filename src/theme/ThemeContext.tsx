@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useMemo } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { AccessibilityInfo } from 'react-native';
 import { darkTheme, lightTheme, ThemeTokens } from './tokens';
 
 interface ThemeContextValue {
@@ -22,13 +23,30 @@ export function ThemeProvider({
   reducedMotion?: boolean;
   children: React.ReactNode;
 }) {
+  const [osReducedMotion, setOsReducedMotion] = useState(false);
+
+  useEffect(() => {
+    AccessibilityInfo.isReduceMotionEnabled?.()
+      .then((enabled) => setOsReducedMotion(Boolean(enabled)))
+      .catch(() => {});
+
+    const sub = AccessibilityInfo.addEventListener?.('reduceMotionChanged', (enabled) => {
+      setOsReducedMotion(Boolean(enabled));
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, []);
+
+  const effectiveReducedMotion = reducedMotion || osReducedMotion;
+
   const value = useMemo<ThemeContextValue>(
     () => ({
       theme: mode === 'dark' ? darkTheme : lightTheme,
       isDark: mode === 'dark',
-      reducedMotion,
+      reducedMotion: effectiveReducedMotion,
     }),
-    [mode, reducedMotion],
+    [mode, effectiveReducedMotion],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

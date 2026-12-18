@@ -1,6 +1,8 @@
 import * as DocumentPicker from 'expo-document-picker';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Animated,
+  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -9,6 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { CategoryIconBadge } from '../components/CategoryIconBadge';
 import {
   Card,
   PrimaryButton,
@@ -17,6 +20,17 @@ import {
   triggerCalmHaptic,
 } from '../components/DesignPrimitives';
 import { NemoCharacter } from '../components/NemoCharacter';
+import { TransactionDetailModal } from '../components/TransactionDetailModal';
+import {
+  resolveNemoStateForEvent,
+} from '../services/character/nemoCharacterMotion';
+import {
+  ACTIVITY_FILTER_OPTIONS,
+  ActivityFilterKey,
+  getTransactionNatureLabel,
+  groupTransactionsByDate,
+  matchesActivityFilter,
+} from '../services/finance/activityHelpers';
 import { COUNTRIES, formatLocalDate, formatMoney } from '../services/globalisation/locale';
 import { useNemoStore } from '../store/NemoStoreContext';
 import { useTheme } from '../theme/ThemeContext';
@@ -24,24 +38,33 @@ import { Transaction, TransactionKind } from '../types/domain';
 import { readPickedPdfBytes } from '../utils/fileBytes';
 
 export function ActivityScreen() {
-  const { theme } = useTheme();
+  const { theme, reducedMotion } = useTheme();
   const {
     workspace,
+    globalNemoState,
     addTransaction,
     updateTransaction,
     deleteTransaction,
     processStatementFile,
     updateStatementCandidate,
     confirmStatementImport,
+    transactionDrafts,
+    saveTransactionDraft,
+    restoreTransactionDraft,
+    submitTransactionDraft,
+    discardTransactionDraft,
   } = useNemoStore();
 
   const [search, setSearch] = useState('');
-  const [kindFilter, setKindFilter] = useState<'all' | TransactionKind>('all');
+  const [activityFilter, setActivityFilter] = useState<ActivityFilterKey>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
+  const [detailTx, setDetailTx] = useState<Transaction | null>(null);
   const [pipelinePct, setPipelinePct] = useState<number | null>(null);
   const [pipelineMsg, setPipelineMsg] = useState<string | null>(null);
   const [pipelineErr, setPipelineErr] = useState<string | null>(null);
   const [importSuccessMsg, setImportSuccessMsg] = useState<string | null>(null);
+
+  const listAnim = useRef(new Animated.Value(1)).current;
 
   // Add / Edit Transaction Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -52,6 +75,7 @@ export function ActivityScreen() {
   const [txCategory, setTxCategory] = useState('');
   const [txDate, setTxDate] = useState(new Date().toISOString().slice(0, 10));
   const [txError, setTxError] = useState<string | null>(null);
+  const [transactionDraftId, setTransactionDraftId] = useState<string | null>(null);
 
   const transactions = workspace?.transactions ?? [];
   const profile = workspace?.profile;
@@ -73,7 +97,7 @@ export function ActivityScreen() {
   const filteredTransactions = useMemo(() => {
     const q = search.trim().toLowerCase();
     return transactions.filter((tx) => {
-      if (kindFilter !== 'all' && tx.kind !== kindFilter) return false;
+      if (!matchesActivityFilter(tx, activityFilter)) return false;
       if (categoryFilter !== 'All' && tx.category !== categoryFilter) return false;
       if (
         q &&
@@ -85,12 +109,34 @@ export function ActivityScreen() {
       }
       return true;
     });
-  }, [transactions, kindFilter, categoryFilter, search]);
+  }, [transactions, activityFilter, categoryFilter, search]);
+
+  const groupedTransactions = useMemo(
+    () =>
+      groupTransactionsByDate(filteredTransactions, {
+        locale: profile?.locale ?? 'en-IN',
+      }),
+    [filteredTransactions, profile?.locale],
+  );
+
+  useEffect(() => {
+    if (reducedMotion) {
+      listAnim.setValue(1);
+      return;
+    }
+    listAnim.setValue(0.85);
+    Animated.timing(listAnim, {
+      toValue: 1,
+      duration: theme.motion.fast,
+      useNativeDriver: true,
+    }).start();
+  }, [activityFilter, categoryFilter, reducedMotion, listAnim, theme.motion.fast]);
 
   if (!workspace || !profile) return null;
 
   const openNewTx = (kind: TransactionKind) => {
     setEditingTx(null);
+    setTransactionDraftId(null);
     setTxKind(kind);
     setTxAmount('');
     setTxDesc('');
@@ -104,6 +150,7 @@ export function ActivityScreen() {
 
   const openEditTx = (tx: Transaction) => {
     setEditingTx(tx);
+    setTransactionDraftId(null);
     setTxKind(tx.kind);
     setTxAmount(String(tx.amount));
     setTxDesc(tx.description);
@@ -123,25 +170,62 @@ export function ActivityScreen() {
       setTxError('Use YYYY-MM-DD format for date.');
       return;
     }
-    if (editingTx) {
-      await updateTransaction(editingTx.id, {
-        kind: txKind,
-        amount: num,
-        description: txDesc.trim() || txCategory,
-        category: txCategory,
-        occurredAt: txDate.trim(),
-      });
-    } else {
-      await addTransaction({
-        kind: txKind,
-        amount: num,
-        description: txDesc.trim() || txCategory,
-        category: txCategory,
-        occurredAt: txDate.trim(),
-      });
+    try {
+      if (editingTx) {
+        await updateTransaction(editingTx.id, {
+          kind: txKind,
+          amount: num,
+          description: txDesc.trim() || txCategory,
+          category: txCategory,
+          occurredAt: txDate.trim(),
+        });
+      } else {
+        await addTransaction({
+          kind: txKind,
+          amount: num,
+          description: txDesc.trim() || txCategory,
+          category: txCategory,
+          occurredAt: txDate.trim(),
+        });
+      }
+      if (transactionDraftId) await submitTransactionDraft(transactionDraftId);
+      triggerCalmHaptic('success');
+      setModalOpen(false);
+    } catch (err) {
+      setTxError(err instanceof Error ? err.message : 'Unable to save transaction.');
     }
-    triggerCalmHaptic('success');
-    setModalOpen(false);
+  };
+
+  const handleSaveDraft = async () => {
+    try {
+      await saveTransactionDraft({
+        draftId: transactionDraftId ?? undefined,
+        kind: txKind,
+        amountText: txAmount,
+        category: txCategory,
+        description: txDesc,
+        occurredAt: txDate,
+      });
+      triggerCalmHaptic('success');
+      setModalOpen(false);
+    } catch (err) {
+      setTxError(err instanceof Error ? err.message : 'Unable to save transaction draft.');
+    }
+  };
+
+  const openTransactionDraft = async (draftId: string) => {
+    const draft = transactionDrafts.find((item) => item.draftId === draftId);
+    if (!draft) return;
+    await restoreTransactionDraft(draftId);
+    setTransactionDraftId(draftId);
+    setEditingTx(null);
+    setTxKind(draft.kind);
+    setTxAmount(draft.amountText);
+    setTxDesc(draft.description);
+    setTxCategory(draft.category);
+    setTxDate(draft.occurredAt);
+    setTxError(null);
+    setModalOpen(true);
   };
 
   const handleUploadPdf = async () => {
@@ -189,7 +273,18 @@ export function ActivityScreen() {
             Transactions, search, and bank statement PDF review
           </Text>
         </View>
-        <NemoCharacter state="idle" presentation="compact" />
+        <NemoCharacter
+          state={
+            pipelinePct !== null
+              ? resolveNemoStateForEvent('financial_data_saving')
+              : pipelineErr
+                ? resolveNemoStateForEvent('financial_warning_detected')
+                : importSuccessMsg
+                  ? resolveNemoStateForEvent('financial_action_succeeded')
+                  : globalNemoState
+          }
+          presentation="compact"
+        />
       </View>
 
       <View style={styles.actionRow}>
@@ -211,6 +306,24 @@ export function ActivityScreen() {
           style={{ flex: 1 }}
         />
       </View>
+
+      {transactionDrafts.some((draft) => draft.status !== 'submitted' && draft.status !== 'discarded') ? (
+        <Card tone="amber" style={{ gap: 8 }}>
+          <Text style={theme.typography.h3}>Unfinished transaction</Text>
+          {transactionDrafts
+            .filter((draft) => draft.status !== 'submitted' && draft.status !== 'discarded')
+            .map((draft) => (
+              <View key={draft.draftId} style={styles.draftRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={theme.typography.bodyMedium}>{draft.description || draft.category || 'Untitled draft'}</Text>
+                  <Text style={theme.typography.caption}>{draft.kind === 'income' ? 'Income' : 'Expense'} · {draft.amountText || 'Amount not entered'} · Unfinished</Text>
+                </View>
+                <PrimaryButton title="Continue" variant="secondary" onPress={() => void openTransactionDraft(draft.draftId)} style={styles.draftButton} />
+                <PrimaryButton title="Discard" variant="ghost" onPress={() => Alert.alert('Discard unfinished draft?', 'This removes the saved draft. No financial record will be changed.', [{ text: 'Keep draft', style: 'cancel' }, { text: 'Discard', style: 'destructive', onPress: () => void discardTransactionDraft(draft.draftId) }])} style={styles.draftButton} />
+              </View>
+            ))}
+        </Card>
+      ) : null}
 
       {pipelinePct !== null && pipelineMsg ? (
         <StateBanner
@@ -401,13 +514,18 @@ export function ActivityScreen() {
           ]}
         />
 
-        <View style={styles.filterRow}>
-          {(['all', 'expense', 'income'] as const).map((k) => {
-            const active = kindFilter === k;
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+          {ACTIVITY_FILTER_OPTIONS.map((opt) => {
+            const active = activityFilter === opt.value;
             return (
               <Pressable
-                key={k}
-                onPress={() => setKindFilter(k)}
+                key={opt.value}
+                onPress={() => {
+                  triggerCalmHaptic('light');
+                  setActivityFilter(opt.value);
+                }}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
                 style={[
                   styles.filterPill,
                   {
@@ -421,17 +539,16 @@ export function ActivityScreen() {
                     theme.typography.caption,
                     {
                       color: active ? theme.colors.primary : theme.colors.textSecondary,
-                      textTransform: 'capitalize',
-                      fontWeight: active ? '700' : '400',
+                      fontWeight: active ? '700' : '500',
                     },
                   ]}
                 >
-                  {k === 'all' ? 'All' : k === 'expense' ? 'Expenses' : 'Income'}
+                  {opt.label}
                 </Text>
               </Pressable>
             );
           })}
-        </View>
+        </ScrollView>
 
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
           {allCategories.map((cat) => {
@@ -463,66 +580,135 @@ export function ActivityScreen() {
       </Card>
 
       {/* Transaction List */}
-      {filteredTransactions.length === 0 ? (
+      {groupedTransactions.length === 0 ? (
         <StateBanner
           kind="empty"
           title="No matching transactions"
           message={
             transactions.length === 0
               ? 'Add an expense, record income, or import a bank statement PDF to get started.'
-              : 'Try clearing your search or category filter.'
+              : 'Try clearing your search or filters.'
           }
         />
       ) : (
-        <View style={{ gap: 10 }}>
-          {filteredTransactions.map((tx) => (
-            <Card key={tx.id} style={styles.txCard}>
-              <View style={styles.topHeader}>
-                <View style={{ flex: 1 }}>
-                  <Text style={theme.typography.bodyMedium}>{tx.description}</Text>
-                  <Text style={theme.typography.caption}>
-                    {tx.category} · {formatLocalDate(tx.occurredAt, profile.locale)}
-                  </Text>
-                </View>
-                <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                  <Text
-                    style={[
-                      theme.typography.h3,
-                      theme.typography.numeric,
-                      {
-                        color:
-                          tx.kind === 'income'
-                            ? theme.colors.positiveText
-                            : theme.colors.textPrimary,
-                      },
-                    ]}
-                  >
-                    {formatMoney(
-                      tx.kind === 'income' ? tx.amount : -tx.amount,
-                      profile.currency,
-                      profile.locale,
-                      { showSign: true },
-                    )}
-                  </Text>
-                  <ProvenanceBadge provenance={tx.provenance} />
-                </View>
+        <Animated.View style={{ gap: 14, opacity: listAnim }}>
+          {groupedTransactions.map((group) => (
+            <View key={group.dateKey} style={styles.dateGroup}>
+              <View style={styles.dateHeader}>
+                <Text style={[theme.typography.label, { color: theme.colors.textSecondary }]}>
+                  {group.title.toUpperCase()}
+                </Text>
+                <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                  {group.transactions.length} {group.transactions.length === 1 ? 'item' : 'items'}
+                </Text>
               </View>
-              <View style={styles.txActions}>
-                <Pressable onPress={() => openEditTx(tx)}>
-                  <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
-                    Edit
-                  </Text>
-                </Pressable>
-                <Pressable onPress={() => deleteTransaction(tx.id)}>
-                  <Text style={[theme.typography.caption, { color: theme.colors.negativeText, fontWeight: '600' }]}>
-                    Delete
-                  </Text>
-                </Pressable>
+              <View style={{ gap: 10 }}>
+                {group.transactions.map((tx) => {
+                  const natureLabel = getTransactionNatureLabel(tx.transactionNature);
+                  return (
+                    <Pressable
+                      key={tx.id}
+                      onPress={() => {
+                        triggerCalmHaptic('light');
+                        setDetailTx(tx);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${tx.description}, ${formatMoney(
+                        tx.kind === 'income' ? tx.amount : -tx.amount,
+                        profile.currency,
+                        profile.locale,
+                        { showSign: true },
+                      )}`}
+                      style={({ pressed }) => ({
+                        opacity: pressed ? 0.92 : 1,
+                        transform: [{ scale: pressed && !reducedMotion ? theme.motion.pressScale : 1 }],
+                      })}
+                    >
+                      <Card style={styles.txCard}>
+                        <View style={styles.txRowMain}>
+                          <CategoryIconBadge
+                            category={tx.category}
+                            kind={tx.kind}
+                            nature={tx.transactionNature}
+                          />
+                          <View style={{ flex: 1, gap: 3 }}>
+                            <Text style={theme.typography.bodyMedium} numberOfLines={1}>
+                              {tx.description}
+                            </Text>
+                            <View style={styles.txMetaRow}>
+                              <Text style={theme.typography.caption} numberOfLines={1}>
+                                {tx.category} · {formatLocalDate(tx.occurredAt, profile.locale)}
+                              </Text>
+                              {natureLabel ? (
+                                <View
+                                  style={[
+                                    styles.natureBadge,
+                                    {
+                                      backgroundColor: theme.colors.primaryTint,
+                                      borderColor: theme.colors.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      theme.typography.caption,
+                                      { color: theme.colors.primary, fontWeight: '600', fontSize: 11 },
+                                    ]}
+                                  >
+                                    {natureLabel}
+                                  </Text>
+                                </View>
+                              ) : null}
+                            </View>
+                          </View>
+                          <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                            <Text
+                              style={[
+                                theme.typography.h3,
+                                theme.typography.numeric,
+                                {
+                                  color:
+                                    tx.kind === 'income'
+                                      ? theme.colors.positiveText
+                                      : theme.colors.textPrimary,
+                                },
+                              ]}
+                            >
+                              {formatMoney(
+                                tx.kind === 'income' ? tx.amount : -tx.amount,
+                                profile.currency,
+                                profile.locale,
+                                { showSign: true },
+                              )}
+                            </Text>
+                            <ProvenanceBadge provenance={tx.provenance} />
+                          </View>
+                        </View>
+                      </Card>
+                    </Pressable>
+                  );
+                })}
               </View>
-            </Card>
+            </View>
           ))}
-        </View>
+        </Animated.View>
       )}
+
+      {/* Transaction Detail Modal */}
+      <TransactionDetailModal
+        visible={detailTx !== null}
+        transaction={detailTx}
+        accounts={workspace.accounts}
+        savingsGoals={workspace.savingsGoals}
+        transactions={transactions}
+        currency={profile.currency}
+        locale={profile.locale}
+        onClose={() => setDetailTx(null)}
+        onEdit={(tx) => openEditTx(tx)}
+        onDelete={async (txId) => {
+          await deleteTransaction(txId);
+        }}
+      />
 
       {/* Add/Edit Transaction Modal */}
       <Modal visible={modalOpen} transparent animationType="fade" onRequestClose={() => setModalOpen(false)}>
@@ -638,6 +824,7 @@ export function ActivityScreen() {
                   onPress={() => setModalOpen(false)}
                   style={{ flex: 1 }}
                 />
+                <PrimaryButton title="Save draft" variant="secondary" onPress={handleSaveDraft} style={{ flex: 1 }} />
                 <PrimaryButton title="Save" onPress={handleSaveTx} style={{ flex: 1 }} />
               </View>
             </ScrollView>
@@ -667,6 +854,15 @@ const styles = StyleSheet.create({
   actionRow: {
     flexDirection: 'row',
     gap: 8,
+  },
+  draftRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  draftButton: {
+    minHeight: 38,
+    paddingHorizontal: 10,
   },
   searchInput: {
     borderWidth: 1,
@@ -704,6 +900,32 @@ const styles = StyleSheet.create({
   },
   txCard: {
     gap: 8,
+  },
+  dateGroup: {
+    gap: 8,
+  },
+  dateHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 4,
+  },
+  txRowMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  txMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  natureBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
   },
   txActions: {
     flexDirection: 'row',

@@ -1,29 +1,44 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Animated,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { BudgetRingChart } from '../components/BudgetRingChart';
+import { CategoryIconBadge } from '../components/CategoryIconBadge';
 import {
   AnimatedNumber,
+  AnimatedProgressBar,
   Card,
   PrimaryButton,
   ProvenanceBadge,
   StateBanner,
 } from '../components/DesignPrimitives';
 import { NemoCharacter } from '../components/NemoCharacter';
-import { formatLocalDate, formatMoney } from '../services/globalisation/locale';
+import { selectDashboardNemoState } from '../services/character/nemoCharacterMotion';
+import { QuickMode } from '../components/QuickActionsModal';
+import {
+  computeCategorySpendingBreakdown,
+  getOverallBudgetSummary,
+} from '../services/finance/financeEngine';
+import { HomeAction, selectHomePresentation } from '../services/finance/homePresentation';
+import {
+  formatLocalDate,
+  formatMoney,
+  getCurrentFinancialPeriod,
+} from '../services/globalisation/locale';
 import { useNemoStore } from '../store/NemoStoreContext';
 import { useTheme } from '../theme/ThemeContext';
 
 export function HomeScreen({
   onOpenQuickActions,
 }: {
-  onOpenQuickActions: () => void;
+  onOpenQuickActions: (mode?: QuickMode) => void;
 }) {
-  const { theme } = useTheme();
+  const { theme, reducedMotion } = useTheme();
   const {
     workspace,
     availableToSpend,
@@ -33,9 +48,24 @@ export function HomeScreen({
     setActiveTab,
     reopenOnboarding,
     globalNemoState,
+    workspaceSnapshotStatus,
   } = useNemoStore();
 
   const [showFormula, setShowFormula] = useState(false);
+  const entranceAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (reducedMotion) {
+      entranceAnim.setValue(1);
+      return;
+    }
+    entranceAnim.setValue(0);
+    Animated.timing(entranceAnim, {
+      toValue: 1,
+      duration: theme.motion.normal,
+      useNativeDriver: true,
+    }).start();
+  }, [reducedMotion, entranceAnim, theme.motion.normal]);
 
   if (!workspace || !availableToSpend) {
     return (
@@ -53,21 +83,69 @@ export function HomeScreen({
   const currency = profile.currency;
   const locale = profile.locale;
 
+  const period = getCurrentFinancialPeriod(
+    profile.financialPeriodStartDay,
+    new Date(),
+    locale,
+  );
+  const overallBudget = getOverallBudgetSummary(budgetStatuses);
+  const categoryBudgets = budgetStatuses.filter(
+    (b) => b.budget.category.trim().toLowerCase() !== 'overall',
+  );
+  const categorySpending = computeCategorySpendingBreakdown(
+    transactions,
+    period.startIso,
+    period.endIso,
+    currency,
+  );
+
   const totalGoalSaved = savingsGoals.reduce((sum, g) => sum + g.currentAmount, 0);
   const recentTxs = transactions.slice(0, 5);
   const hasOverBudget = budgetStatuses.some((b) => b.status === 'over_budget');
 
-  const contextualNemoState =
-    hasOverBudget || availableToSpend.availableToSpend < 0
-      ? 'concerned'
-      : globalNemoState;
+  const contextualNemoState = selectDashboardNemoState({
+    hasOverBudget,
+    availableToSpend: availableToSpend.availableToSpend,
+    globalNemoState,
+  });
 
   const contextualMessage =
     availableToSpend.sufficiencyStatus === 'insufficient'
       ? `Hi ${profile.preferredName}! Add an income source or bank balance in Plan so I can calculate your Available-to-Spend.`
+      : availableToSpend.sufficiencyStatus === 'partial'
+        ? `I have a partial picture for ${currentPeriodLabel}. We can refine it before you rely on the estimate.`
       : hasOverBudget
         ? `One or more budgets crossed their limit for ${currentPeriodLabel}. Want to review adjustments together?`
         : `Looking calm for ${currentPeriodLabel}, ${profile.preferredName}. Ask me anytime before making a bigger purchase.`;
+  const homePresentation = selectHomePresentation({
+    availableToSpend,
+    insights,
+    hasTransactions: transactions.length > 0,
+    hasAccounts: accounts.length > 0,
+    hasIncomeSources: workspace.incomeSources.length > 0,
+  });
+
+  const handleHomeAction = (action: HomeAction) => {
+    if (action.kind === 'quick') {
+      onOpenQuickActions(action.quickMode);
+      return;
+    }
+    setActiveTab(action.tab);
+  };
+
+  const entranceStyle = reducedMotion
+    ? undefined
+    : {
+        opacity: entranceAnim,
+        transform: [
+          {
+            translateY: entranceAnim.interpolate({
+              inputRange: [0, 1],
+              outputRange: [8, 0],
+            }),
+          },
+        ],
+      };
 
   return (
     <ScrollView
@@ -82,13 +160,210 @@ export function HomeScreen({
             Hello, {profile.preferredName || 'Friend'}
           </Text>
         </View>
-        <PrimaryButton
-          title="+ Quick Action"
-          onPress={onOpenQuickActions}
-          variant="secondary"
-          style={styles.quickBtn}
-        />
       </View>
+
+      {workspaceSnapshotStatus === 'cached_offline' ? (
+        <StateBanner
+          kind="attention"
+          title="Offline view"
+          message="This financial picture is from your last successful sync. Review it, but financial actions remain unavailable until Nemo reconnects."
+        />
+      ) : null}
+
+      {/* Hero Cash vs Projected Allowance Card */}
+      {(() => {
+        const hasVerifiedCash = availableToSpend.actualVerifiedBalance !== null;
+        const primaryValue = hasVerifiedCash
+          ? availableToSpend.currentlyAvailableCash
+          : availableToSpend.availableToSpend;
+        const primaryProvenance = hasVerifiedCash
+          ? accounts.find((a) => a.accountType !== 'credit_card')?.provenance ?? 'user_entered'
+          : availableToSpend.provenance;
+
+        return (
+          <Card tone={primaryValue < 0 ? 'coral' : 'default'}>
+            <View style={styles.cardTopRow}>
+              <Text style={theme.typography.label}>{homePresentation.primary.label.toUpperCase()}</Text>
+              <ProvenanceBadge provenance={primaryProvenance} />
+            </View>
+
+            {homePresentation.primary.kind === 'unavailable' ? (
+              <Text style={[theme.typography.h2, { marginTop: 6 }]}>
+                Not enough information yet
+              </Text>
+            ) : (
+              <AnimatedNumber
+                value={primaryValue}
+                formatter={(n) => formatMoney(n, currency, locale)}
+                style={[
+                  theme.typography.heroNum,
+                  {
+                    marginTop: 6,
+                    color:
+                      primaryValue < 0
+                        ? theme.colors.negativeText
+                        : theme.colors.textPrimary,
+                  },
+                ]}
+              />
+            )}
+
+            <Text style={[theme.typography.caption, { marginTop: 6 }]}>
+              {homePresentation.primary.kind === 'unavailable'
+                ? homePresentation.primary.explanation
+                : hasVerifiedCash
+                ? 'Verified cash on hand from your linked accounts — does not include unreceived expected income.'
+                : availableToSpend.sufficiencyStatus === 'insufficient'
+                  ? `Missing data: ${availableToSpend.missingInputs.join(', ')}. Add a verified account balance or income source.`
+                  : availableToSpend.unreceivedExpectedIncome > 0
+                    ? `Estimated allowance (${availableToSpend.missingInputs.join(', ')}). No verified bank balance added yet.`
+                    : 'Calculated deterministically from recorded income, expenses, budgets, savings & debt.'}
+            </Text>
+
+            {hasVerifiedCash ? (
+              <View
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTopWidth: 1,
+                  borderTopColor: theme.colors.border,
+                }}
+              >
+                <View style={styles.cardTopRow}>
+                  <Text style={theme.typography.label}>PROJECTED SPENDING ALLOWANCE</Text>
+                  <ProvenanceBadge provenance={availableToSpend.provenance} />
+                </View>
+                <Text
+                  style={[
+                    theme.typography.h3,
+                    theme.typography.numeric,
+                    {
+                      marginTop: 4,
+                      color:
+                        availableToSpend.availableToSpend < 0
+                          ? theme.colors.negativeText
+                          : theme.colors.textPrimary,
+                    },
+                  ]}
+                >
+                  {formatMoney(availableToSpend.availableToSpend, currency, locale)}
+                </Text>
+                <Text style={[theme.typography.caption, { marginTop: 2 }]}>
+                  {availableToSpend.unreceivedExpectedIncome > 0
+                    ? `Estimate including ${formatMoney(availableToSpend.unreceivedExpectedIncome, currency, locale)} in expected income not yet received.`
+                    : availableToSpend.sufficiencyStatus === 'partial'
+                      ? `Estimated with partial inputs (${availableToSpend.missingInputs.join(', ')}).`
+                      : 'Calculated full-period allowance after budgets, savings & debt.'}
+                </Text>
+              </View>
+            ) : null}
+
+            <Pressable onPress={() => setShowFormula((v) => !v)} style={{ marginTop: 10 }}>
+              <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                {showFormula ? 'Hide formula breakdown ↑' : 'How Nemo calculates this ↓'}
+              </Text>
+            </Pressable>
+
+            {showFormula ? (
+              <View style={[styles.formulaBox, { borderTopColor: theme.colors.border }]}>
+                <Text style={theme.typography.caption}>{availableToSpend.formulaDescription}</Text>
+                <View style={styles.formulaLine}>
+                  <Text style={theme.typography.caption}>Recorded monthly income</Text>
+                  <Text style={theme.typography.numeric}>
+                    {formatMoney(availableToSpend.recordedMonthlyIncome, currency, locale)}
+                  </Text>
+                </View>
+                {availableToSpend.unreceivedExpectedIncome > 0 ? (
+                  <View style={styles.formulaLine}>
+                    <Text style={theme.typography.caption}>Expected income (not yet received)</Text>
+                    <Text style={theme.typography.numeric}>
+                      {formatMoney(availableToSpend.unreceivedExpectedIncome, currency, locale)}
+                    </Text>
+                  </View>
+                ) : null}
+                <View style={styles.formulaLine}>
+                  <Text style={theme.typography.caption}>Recorded expenses</Text>
+                  <Text style={theme.typography.numeric}>
+                    −{formatMoney(availableToSpend.recordedMonthlyExpenses, currency, locale)}
+                  </Text>
+                </View>
+                <View style={styles.formulaLine}>
+                  <Text style={theme.typography.caption}>Remaining category budgets</Text>
+                  <Text style={theme.typography.numeric}>
+                    −{formatMoney(availableToSpend.plannedCategoryBudgetsRemaining, currency, locale)}
+                  </Text>
+                </View>
+                <View style={styles.formulaLine}>
+                  <Text style={theme.typography.caption}>Savings target & debt obligations</Text>
+                  <Text style={theme.typography.numeric}>
+                    −
+                    {formatMoney(
+                      availableToSpend.monthlySavingsCommitment + availableToSpend.monthlyDebtObligation,
+                      currency,
+                      locale,
+                    )}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
+          </Card>
+        );
+      })()}
+
+      {/* Supported attention and contextual next action */}
+      {homePresentation.attention ? (
+        <Card
+          tone={
+            homePresentation.attention.tone === 'negative'
+              ? 'coral'
+              : homePresentation.attention.tone === 'attention'
+                ? 'amber'
+                : 'default'
+          }
+        >
+          <View style={styles.cardTopRow}>
+            <Text style={theme.typography.h3}>{homePresentation.attention.title}</Text>
+            <ProvenanceBadge provenance={homePresentation.attention.provenance} />
+          </View>
+          <Text style={[theme.typography.body, { marginTop: 6 }]}>
+            {homePresentation.attention.body}
+          </Text>
+        </Card>
+      ) : null}
+
+      {homePresentation.actions.length > 0 ? (
+        <Animated.View style={[styles.nextActionCard, entranceStyle]}>
+          <Text style={theme.typography.h3}>What should I do next?</Text>
+          <View style={styles.actionRow}>
+            {homePresentation.actions.map((action) => (
+              <PrimaryButton
+                key={action.key}
+                title={action.label}
+                variant={action.key === 'review_plan' ? 'secondary' : 'primary'}
+                onPress={() => handleHomeAction(action)}
+                style={styles.nextActionButton}
+              />
+            ))}
+          </View>
+        </Animated.View>
+      ) : null}
+
+      {/* Companion presentation stays secondary to the financial answer */}
+      <Pressable
+        onPress={() => setActiveTab('Nemo')}
+        accessibilityRole="button"
+        accessibilityLabel="Open Nemo"
+      >
+        <NemoCharacter
+          state={contextualNemoState}
+          presentation="compact"
+          message={
+            availableToSpend.sufficiencyStatus === 'insufficient'
+              ? 'I can help you add the information needed for a safe estimate.'
+              : contextualMessage
+          }
+        />
+      </Pressable>
 
       {/* Incomplete Onboarding Banner */}
       {workspace.onboarding.allowDashboardWithIncomplete &&
@@ -102,96 +377,30 @@ export function HomeScreen({
         />
       ) : null}
 
-      {/* Compact Nemo Presence */}
-      <Pressable onPress={() => setActiveTab('Nemo')}>
-        <NemoCharacter
-          state={contextualNemoState}
-          presentation="compact"
-          message={contextualMessage}
-        />
-      </Pressable>
-
-      {/* Hero Available-to-Spend Card */}
-      <Card tone={availableToSpend.availableToSpend < 0 ? 'coral' : 'default'}>
-        <View style={styles.cardTopRow}>
-          <Text style={theme.typography.label}>AVAILABLE TO SPEND</Text>
-          <ProvenanceBadge provenance={availableToSpend.provenance} />
-        </View>
-
-        <AnimatedNumber
-          value={availableToSpend.availableToSpend}
-          formatter={(n) => formatMoney(n, currency, locale)}
-          style={[
-            theme.typography.heroNum,
-            {
-              marginTop: 6,
-              color:
-                availableToSpend.availableToSpend < 0
-                  ? theme.colors.negativeText
-                  : theme.colors.textPrimary,
-            },
-          ]}
-        />
-
-        <Text style={[theme.typography.caption, { marginTop: 6 }]}>
-          {availableToSpend.sufficiencyStatus === 'insufficient'
-            ? `Missing data: ${availableToSpend.missingInputs.join(', ')}.`
-            : availableToSpend.sufficiencyStatus === 'partial'
-              ? `Estimated with partial inputs (${availableToSpend.missingInputs.join(', ')} missing).`
-              : 'Calculated deterministically from your income, expenses, open budgets, savings & debt.'}
-        </Text>
-
-        <Pressable onPress={() => setShowFormula((v) => !v)} style={{ marginTop: 10 }}>
-          <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
-            {showFormula ? 'Hide formula breakdown ↑' : 'How Nemo calculates this ↓'}
-          </Text>
-        </Pressable>
-
-        {showFormula ? (
-          <View style={[styles.formulaBox, { borderTopColor: theme.colors.border }]}>
-            <Text style={theme.typography.caption}>{availableToSpend.formulaDescription}</Text>
-            <View style={styles.formulaLine}>
-              <Text style={theme.typography.caption}>Effective monthly income</Text>
-              <Text style={theme.typography.numeric}>
-                {formatMoney(
-                  Math.max(
-                    availableToSpend.expectedMonthlyIncome,
-                    availableToSpend.recordedMonthlyIncome,
-                  ),
-                  currency,
-                  locale,
-                )}
+      {/* Overall Monthly Budget Ring */}
+      {overallBudget ? <Animated.View style={entranceStyle}>
+        <Card>
+          <View style={styles.sectionHeader}>
+            <Text style={theme.typography.h3}>Overall Monthly Budget</Text>
+            <Pressable onPress={() => setActiveTab('Plan')}>
+              <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                Manage →
               </Text>
-            </View>
-            <View style={styles.formulaLine}>
-              <Text style={theme.typography.caption}>Recorded expenses</Text>
-              <Text style={theme.typography.numeric}>
-                −{formatMoney(availableToSpend.recordedMonthlyExpenses, currency, locale)}
-              </Text>
-            </View>
-            <View style={styles.formulaLine}>
-              <Text style={theme.typography.caption}>Remaining category budgets</Text>
-              <Text style={theme.typography.numeric}>
-                −{formatMoney(availableToSpend.plannedCategoryBudgetsRemaining, currency, locale)}
-              </Text>
-            </View>
-            <View style={styles.formulaLine}>
-              <Text style={theme.typography.caption}>Savings target & debt obligations</Text>
-              <Text style={theme.typography.numeric}>
-                −
-                {formatMoney(
-                  availableToSpend.monthlySavingsCommitment + availableToSpend.monthlyDebtObligation,
-                  currency,
-                  locale,
-                )}
-              </Text>
-            </View>
+            </Pressable>
           </View>
-        ) : null}
-      </Card>
+          <View style={{ marginTop: 10 }}>
+            <BudgetRingChart
+              budgetStatus={overallBudget}
+              currency={currency}
+              locale={locale}
+              onSetupPress={() => setActiveTab('Plan')}
+            />
+          </View>
+        </Card>
+      </Animated.View> : null}
 
       {/* Actual Bank Balance vs Monthly Cashflow */}
-      <Card tone="elevated">
+      {accounts.length > 0 ? <Card tone="elevated">
         <View style={styles.cardTopRow}>
           <Text style={theme.typography.label}>ACTUAL ACCOUNT BALANCES</Text>
           <ProvenanceBadge
@@ -208,12 +417,19 @@ export function HomeScreen({
         <Text style={[theme.typography.caption, { marginTop: 2 }]}>
           Actual bank balances are kept distinct from monthly calculated Available-to-Spend.
         </Text>
-      </Card>
+      </Card> : null}
 
       {/* Income, Expenses, Savings Trio */}
-      <View style={styles.trioRow}>
+      {availableToSpend.recordedMonthlyIncome > 0 ||
+      availableToSpend.expectedMonthlyIncome > 0 ||
+      availableToSpend.recordedMonthlyExpenses > 0 ||
+      totalGoalSaved > 0 ? <View style={styles.trioRow}>
         <Card style={styles.trioCard}>
-          <Text style={theme.typography.caption}>Monthly Income</Text>
+          <Text style={theme.typography.caption}>
+            {availableToSpend.recordedMonthlyIncome > 0 || availableToSpend.expectedMonthlyIncome === 0
+              ? 'Recorded Income'
+              : 'Expected Income'}
+          </Text>
           <Text
             style={[
               theme.typography.h3,
@@ -222,10 +438,9 @@ export function HomeScreen({
             ]}
           >
             {formatMoney(
-              Math.max(
-                availableToSpend.expectedMonthlyIncome,
-                availableToSpend.recordedMonthlyIncome,
-              ),
+              availableToSpend.recordedMonthlyIncome > 0
+                ? availableToSpend.recordedMonthlyIncome
+                : availableToSpend.expectedMonthlyIncome,
               currency,
               locale,
               { compact: true },
@@ -258,25 +473,52 @@ export function HomeScreen({
             {formatMoney(totalGoalSaved, currency, locale, { compact: true })}
           </Text>
         </Card>
-      </View>
+      </View> : null}
 
-      {/* Budget Progress */}
-      <Card>
+      {/* Category Spending Breakdown */}
+      {categorySpending.length > 0 ? <Card>
         <View style={styles.sectionHeader}>
-          <Text style={theme.typography.h3}>Budget Progress</Text>
+          <Text style={theme.typography.h3}>Category Spending</Text>
+          <Pressable onPress={() => setActiveTab('Activity')}>
+            <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+              Activity →
+            </Text>
+          </Pressable>
+        </View>
+        <View style={styles.listStack}>
+            {categorySpending.slice(0, 4).map((item) => (
+              <View key={item.category} style={styles.catSpendRow}>
+                <CategoryIconBadge category={item.category} kind="expense" />
+                <View style={{ flex: 1, gap: 4 }}>
+                  <View style={styles.budgetTop}>
+                    <Text style={theme.typography.bodyMedium}>{item.category}</Text>
+                    <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                      {formatMoney(item.spent, currency, locale)} ({item.sharePct}%)
+                    </Text>
+                  </View>
+                  <AnimatedProgressBar
+                    pct={item.sharePct}
+                    color={theme.colors.primary}
+                    height={6}
+                  />
+                </View>
+              </View>
+            ))}
+        </View>
+      </Card> : null}
+
+      {/* Category Budgets Progress */}
+      {categoryBudgets.length > 0 ? <Card>
+        <View style={styles.sectionHeader}>
+          <Text style={theme.typography.h3}>Category Budgets</Text>
           <Pressable onPress={() => setActiveTab('Plan')}>
             <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
               Manage →
             </Text>
           </Pressable>
         </View>
-        {budgetStatuses.length === 0 ? (
-          <Text style={[theme.typography.caption, { marginTop: 8 }]}>
-            No budgets set yet. Create monthly or category limits in Plan.
-          </Text>
-        ) : (
-          <View style={styles.listStack}>
-            {budgetStatuses.slice(0, 4).map((item) => {
+        <View style={styles.listStack}>
+            {categoryBudgets.slice(0, 4).map((item) => {
               const barColor =
                 item.status === 'over_budget'
                   ? theme.colors.negativeAccent
@@ -292,29 +534,18 @@ export function HomeScreen({
                       {formatMoney(item.budget.monthlyLimit, currency, locale)}
                     </Text>
                   </View>
-                  <View style={[styles.barTrack, { backgroundColor: theme.colors.surfaceElevated }]}>
-                    <View
-                      style={[
-                        styles.barFill,
-                        {
-                          width: `${Math.min(100, item.utilizationPct)}%`,
-                          backgroundColor: barColor,
-                        },
-                      ]}
-                    />
-                  </View>
+                  <AnimatedProgressBar pct={item.utilizationPct} color={barColor} />
                 </View>
               );
             })}
-          </View>
-        )}
-      </Card>
+        </View>
+      </Card> : null}
 
       {/* Personalized Insights */}
-      {insights.length > 0 ? (
+      {insights.filter((ins) => ins.id !== homePresentation.attention?.id).length > 0 ? (
         <View style={styles.listStack}>
           <Text style={theme.typography.h3}>Personalised Insights</Text>
-          {insights.map((ins) => (
+          {insights.filter((ins) => ins.id !== homePresentation.attention?.id).map((ins) => (
             <Card
               key={ins.id}
               tone={
@@ -353,7 +584,7 @@ export function HomeScreen({
       ) : null}
 
       {/* Recent Transactions */}
-      <Card>
+      {recentTxs.length > 0 ? <Card>
         <View style={styles.sectionHeader}>
           <Text style={theme.typography.h3}>Recent Transactions</Text>
           <Pressable onPress={() => setActiveTab('Activity')}>
@@ -362,17 +593,17 @@ export function HomeScreen({
             </Text>
           </Pressable>
         </View>
-        {recentTxs.length === 0 ? (
-          <Text style={[theme.typography.caption, { marginTop: 8 }]}>
-            No transactions recorded yet. Add one via Quick Actions or import a PDF statement in Activity.
-          </Text>
-        ) : (
-          <View style={styles.listStack}>
+        <View style={styles.listStack}>
             {recentTxs.map((tx) => (
               <View
                 key={tx.id}
                 style={[styles.txRow, { borderBottomColor: theme.colors.border }]}
               >
+                <CategoryIconBadge
+                  category={tx.category}
+                  kind={tx.kind}
+                  nature={tx.transactionNature}
+                />
                 <View style={{ flex: 1 }}>
                   <Text style={theme.typography.bodyMedium}>{tx.description}</Text>
                   <Text style={theme.typography.caption}>
@@ -403,9 +634,8 @@ export function HomeScreen({
                 </View>
               </View>
             ))}
-          </View>
-        )}
-      </Card>
+        </View>
+      </Card> : null}
     </ScrollView>
   );
 }
@@ -425,10 +655,17 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  quickBtn: {
-    minHeight: 40,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+  nextActionCard: {
+    gap: 10,
+  },
+  actionRow: {
+    flexDirection: 'row',
+    gap: 10,
+    flexWrap: 'wrap',
+  },
+  nextActionButton: {
+    flexGrow: 1,
+    flexBasis: 150,
   },
   cardTopRow: {
     flexDirection: 'row',
@@ -483,7 +720,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 10,
     paddingBottom: 10,
     borderBottomWidth: 1,
+  },
+  catSpendRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
 });

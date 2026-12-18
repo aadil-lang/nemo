@@ -36,6 +36,21 @@ export const PALETTE = {
   darkCoralBg: '#361E1A',
 } as const;
 
+export const MOTION_TOKENS = {
+  fast: 150,
+  normal: 240,
+  slow: 360,
+  pressScale: 0.97,
+} as const;
+
+export const INTERACTION_TOKENS = {
+  minTarget: 44,
+  comfortableTarget: 48,
+  actionGap: 10,
+  formSheetPadding: 20,
+  formSheetMaxHeight: '90%',
+} as const;
+
 export interface ThemeTokens {
   mode: 'light' | 'dark';
   colors: {
@@ -61,7 +76,16 @@ export interface ThemeTokens {
     borderStrong: string;
     tabBarBg: string;
     shadowColor: string;
+    trackBg: string;
+    heroBorder: string;
+    iconBadgeNeutral: string;
+    iconBadgeTeal: string;
+    iconBadgeMint: string;
+    iconBadgeAmber: string;
+    iconBadgeCoral: string;
   };
+  motion: typeof MOTION_TOKENS;
+  interaction: typeof INTERACTION_TOKENS;
   radius: {
     card: number;
     cardLarge: number;
@@ -186,7 +210,16 @@ export const lightTheme: ThemeTokens = {
     borderStrong: PALETTE.borderStrong,
     tabBarBg: PALETTE.white,
     shadowColor: PALETTE.deepForest,
+    trackBg: '#E8ECE6',
+    heroBorder: '#CBE3DD',
+    iconBadgeNeutral: PALETTE.ivoryElevated,
+    iconBadgeTeal: PALETTE.tealTint,
+    iconBadgeMint: PALETTE.softMint,
+    iconBadgeAmber: PALETTE.amberBg,
+    iconBadgeCoral: PALETTE.coralBg,
   },
+  motion: MOTION_TOKENS,
+  interaction: INTERACTION_TOKENS,
   radius: {
     card: 18,
     cardLarge: 20,
@@ -239,7 +272,16 @@ export const darkTheme: ThemeTokens = {
     borderStrong: '#385754',
     tabBarBg: PALETTE.darkSurface,
     shadowColor: '#000000',
+    trackBg: '#243836',
+    heroBorder: '#2B524D',
+    iconBadgeNeutral: PALETTE.darkElevated,
+    iconBadgeTeal: PALETTE.darkMintBg,
+    iconBadgeMint: PALETTE.darkMintBg,
+    iconBadgeAmber: PALETTE.darkAmberBg,
+    iconBadgeCoral: PALETTE.darkCoralBg,
   },
+  motion: MOTION_TOKENS,
+  interaction: INTERACTION_TOKENS,
   radius: lightTheme.radius,
   spacing,
   typography: buildTypography(PALETTE.darkText, PALETTE.darkTextMuted),

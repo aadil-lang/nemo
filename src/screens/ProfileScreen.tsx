@@ -37,6 +37,8 @@ export function ProfileScreen() {
   const [debtPaymentStr, setDebtPaymentStr] = useState(
     String(workspace?.profile.monthlyDebtPayment ?? 0),
   );
+  const [consentSaving, setConsentSaving] = useState(false);
+  const [consentError, setConsentError] = useState<string | null>(null);
 
   if (!workspace) return null;
   const { profile } = workspace;
@@ -53,6 +55,18 @@ export function ProfileScreen() {
     setPeriodStartStr(String(startDay));
     setSavedToast('Financial period and commitments updated.');
     triggerCalmHaptic('success');
+  };
+
+  const handleConsentChange = async (patch: Parameters<typeof updateConsent>[0]) => {
+    setConsentError(null);
+    setConsentSaving(true);
+    try {
+      await updateConsent(patch);
+    } catch (err) {
+      setConsentError(err instanceof Error ? err.message : 'Unable to save consent.');
+    } finally {
+      setConsentSaving(false);
+    }
   };
 
   return (
@@ -182,6 +196,13 @@ export function ProfileScreen() {
       {/* Privacy & Consent */}
       <Card style={{ gap: 8 }}>
         <Text style={theme.typography.h3}>Privacy & Data Consent</Text>
+        {consentError ? (
+          <StateBanner
+            kind="error"
+            title="Consent was not saved"
+            message={consentError}
+          />
+        ) : null}
         <View style={[styles.switchRow, { borderBottomColor: theme.colors.border }]}>
           <View style={{ flex: 1 }}>
             <Text style={theme.typography.bodyMedium}>Financial data processing</Text>
@@ -189,7 +210,8 @@ export function ProfileScreen() {
           </View>
           <Switch
             value={profile.consent.financialDataProcessing}
-            onValueChange={(v) => updateConsent({ financialDataProcessing: v })}
+            onValueChange={(v) => void handleConsentChange({ financialDataProcessing: v })}
+            disabled={consentSaving}
             trackColor={{ true: theme.colors.primary }}
           />
         </View>
@@ -200,7 +222,8 @@ export function ProfileScreen() {
           </View>
           <Switch
             value={profile.consent.aiContextRetrieval}
-            onValueChange={(v) => updateConsent({ aiContextRetrieval: v })}
+            onValueChange={(v) => void handleConsentChange({ aiContextRetrieval: v })}
+            disabled={consentSaving}
             trackColor={{ true: theme.colors.primary }}
           />
         </View>
@@ -211,7 +234,8 @@ export function ProfileScreen() {
           </View>
           <Switch
             value={profile.consent.statementParsing}
-            onValueChange={(v) => updateConsent({ statementParsing: v })}
+            onValueChange={(v) => void handleConsentChange({ statementParsing: v })}
+            disabled={consentSaving}
             trackColor={{ true: theme.colors.primary }}
           />
         </View>

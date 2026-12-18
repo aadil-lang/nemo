@@ -1,4 +1,5 @@
 import { CountryCode, CurrencyCode, IncomeFrequency } from '../../types/domain';
+import { fromMinorUnits, multiplyMinorRatio, toMinorUnits } from '../finance/money';
 
 export interface CurrencyConfig {
   code: CurrencyCode;
@@ -255,22 +256,35 @@ export function getFrequencyLabel(freq: IncomeFrequency, country: CountryCode): 
   return labels[freq];
 }
 
-export function normalizeIncomeToMonthly(amount: number, frequency: IncomeFrequency): number {
+export function normalizeIncomeToMonthlyMinor(
+  amount: number,
+  frequency: IncomeFrequency,
+  currency: CurrencyCode = 'INR',
+): number {
   if (!Number.isFinite(amount) || amount <= 0) return 0;
+  const minor = toMinorUnits(amount, currency);
   switch (frequency) {
     case 'monthly':
-      return amount;
+      return minor;
     case 'biweekly':
-      return (amount * 26) / 12;
+      return multiplyMinorRatio(minor, 26, 12);
     case 'weekly':
-      return (amount * 52) / 12;
+      return multiplyMinorRatio(minor, 52, 12);
     case 'quarterly':
-      return amount / 3;
+      return multiplyMinorRatio(minor, 1, 3);
     case 'annual':
-      return amount / 12;
+      return multiplyMinorRatio(minor, 1, 12);
     case 'irregular':
-      return amount * 0.7; // Conservative 70% baseline weighting for irregular income
+      return multiplyMinorRatio(minor, 7, 10); // Conservative 70% baseline weighting
   }
+}
+
+export function normalizeIncomeToMonthly(
+  amount: number,
+  frequency: IncomeFrequency,
+  currency: CurrencyCode = 'INR',
+): number {
+  return fromMinorUnits(normalizeIncomeToMonthlyMinor(amount, frequency, currency), currency);
 }
 
 export interface FinancialPeriod {

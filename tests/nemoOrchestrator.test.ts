@@ -129,3 +129,68 @@ test('Nemo AI orchestrator returns grounded calculated Available-to-Spend', asyn
   assert.ok(res.replyText.includes('45,000'));
   assert.ok(res.groundedFacts.some((f) => f.label === 'Available-to-Spend'));
 });
+
+test('Nemo distinguishes verified currently available cash from projected allowance when expected salary exceeds recorded income', async () => {
+  const snapshot: FinanceSnapshotInput = {
+    ...baseSnapshot({ monthlySavingsTarget: 10000, monthlyDebtPayment: 0 }),
+    accounts: [
+      {
+        id: 'acc-1',
+        userId: 'u1',
+        name: 'HDFC Checking',
+        institution: 'HDFC',
+        accountType: 'checking',
+        currency: 'INR',
+        actualBalance: 5000,
+        provenance: 'verified',
+        lastReconciledAt: '2026-12-10T00:00:00Z',
+      },
+    ],
+    incomeSources: [
+      {
+        id: 'inc-65k',
+        userId: 'u1',
+        name: 'Expected Salary',
+        amount: 65000,
+        currency: 'INR',
+        frequency: 'monthly',
+        category: 'Salary',
+        isActive: true,
+        provenance: 'user_entered',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    transactions: [],
+  };
+
+  const res = await orchestrateNemoReply({
+    userPrompt: 'How much can I spend right now?',
+    snapshot,
+    history: [],
+  });
+
+  assert.ok(res.replyText.includes('5,000'));
+  assert.ok(res.replyText.includes('55,000'));
+  assert.ok(res.replyText.includes('not yet received'));
+  assert.ok(res.groundedFacts.some((f) => f.label === 'Currently Available Cash' && f.value.includes('5,000')));
+  assert.ok(res.groundedFacts.some((f) => f.label === 'Available-to-Spend' && f.value.includes('55,000')));
+});
+
+test('Nemo avoids implying verified cash when no bank account or income exists', async () => {
+  const noAccountsRes = await orchestrateNemoReply({
+    userPrompt: 'How much can I spend?',
+    snapshot: baseSnapshot({ monthlySavingsTarget: 10000 }),
+    history: [],
+  });
+  assert.ok(noAccountsRes.replyText.includes('do not have a verified account balance'));
+  assert.equal(noAccountsRes.groundedFacts.some((f) => f.label === 'Currently Available Cash'), false);
+
+  const missingIncomeRes = await orchestrateNemoReply({
+    userPrompt: 'How much can I spend?',
+    snapshot: { ...baseSnapshot(), accounts: [], incomeSources: [], transactions: [] },
+    history: [],
+  });
+  assert.equal(missingIncomeRes.nemoState, 'concerned');
+  assert.ok(missingIncomeRes.replyText.includes('do not have enough'));
+});

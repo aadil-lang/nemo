@@ -29,8 +29,16 @@ export type IncomeFrequency =
 
 export type TransactionKind = 'income' | 'expense';
 
+export type TransactionNature =
+  | 'standard'
+  | 'refund'
+  | 'internal_transfer'
+  | 'savings_contribution'
+  | 'credit_card_repayment';
+
 export type OnboardingStepKey =
   | 'welcome'
+  | 'financial_context_consent'
   | 'personal_details'
   | 'employment_income'
   | 'regular_expenses'
@@ -135,13 +143,18 @@ export interface Transaction {
   id: string;
   userId: string;
   kind: TransactionKind;
+  transactionNature?: TransactionNature;
   amount: number;
   currency: CurrencyCode;
   category: string;
   description: string;
   merchant?: string;
-  occurredAt: string; // ISO YYYY-MM-DD
+  occurredAt: string; // ISO YYYY-MM-DD (transaction date used for reporting period)
+  postedAt?: string;  // ISO YYYY-MM-DD (optional bank settlement/posting date)
   accountId?: string;
+  destinationAccountId?: string;
+  savingsGoalId?: string;
+  originalTransactionId?: string;
   provenance: DataProvenance;
   statementJobId?: string;
   fingerprint?: string;
@@ -229,6 +242,7 @@ export interface PendingMutationProposal {
   summary: string;
   payload: Record<string, unknown>;
   status: 'pending_confirmation' | 'confirmed' | 'cancelled';
+  version?: number;
 }
 
 export interface ChatMessage {
@@ -240,18 +254,40 @@ export interface ChatMessage {
   followUpSuggestions?: string[];
   proposal?: PendingMutationProposal;
   groundedFacts?: Array<{ label: string; value: string; provenance: DataProvenance }>;
+  deliveryStatus?: 'pending' | 'sent' | 'failed' | 'processing_unknown';
+  deliveryError?: string;
   createdAt: string;
 }
 
 export interface AvailableToSpendBreakdown {
   availableToSpend: number;
+  currentlyAvailableCash: number;
+  unreceivedExpectedIncome: number;
   actualVerifiedBalance: number | null;
   expectedMonthlyIncome: number;
   recordedMonthlyIncome: number;
   recordedMonthlyExpenses: number;
+  periodRefunds: number;
+  periodSavingsContributions: number;
+  netCashFlow: number;
   plannedCategoryBudgetsRemaining: number;
   monthlySavingsCommitment: number;
   monthlyDebtObligation: number;
+  minorUnits: {
+    availableToSpend: number;
+    currentlyAvailableCash: number;
+    unreceivedExpectedIncome: number;
+    actualVerifiedBalance: number | null;
+    expectedMonthlyIncome: number;
+    recordedMonthlyIncome: number;
+    recordedMonthlyExpenses: number;
+    periodRefunds: number;
+    periodSavingsContributions: number;
+    netCashFlow: number;
+    plannedCategoryBudgetsRemaining: number;
+    monthlySavingsCommitment: number;
+    monthlyDebtObligation: number;
+  };
   formulaDescription: string;
   sufficiencyStatus: 'sufficient' | 'partial' | 'insufficient';
   provenance: Extract<DataProvenance, 'calculated' | 'estimated'>;

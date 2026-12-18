@@ -7,6 +7,7 @@ import {
   Transaction,
   TransactionKind,
 } from '../../types/domain';
+import { generateUuid } from '../../utils/uuid';
 import { extractPdfTextLines } from './pdfParser';
 
 export interface PipelineProgressUpdate {
@@ -410,10 +411,11 @@ export function confirmStatementCandidates(params: {
   const now = new Date().toISOString();
   return params.job.candidates
     .filter((c) => c.reviewStatus === 'approved')
-    .map((c, idx) => ({
-      id: `tx-stmt-${Date.now()}-${idx}`,
+    .map((c) => ({
+      id: generateUuid(),
       userId: params.userId,
       kind: c.kind,
+      transactionNature: 'standard' as const,
       amount: c.amount,
       currency: params.currency,
       category: c.category,

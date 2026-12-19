@@ -53,10 +53,19 @@ export function ActivityScreen() {
     restoreTransactionDraft,
     submitTransactionDraft,
     discardTransactionDraft,
+    pendingActivityFilter,
+    clearPendingActivityFilter,
   } = useNemoStore();
 
   const [search, setSearch] = useState('');
   const [activityFilter, setActivityFilter] = useState<ActivityFilterKey>('all');
+
+  useEffect(() => {
+    if (pendingActivityFilter) {
+      setActivityFilter(pendingActivityFilter);
+      clearPendingActivityFilter();
+    }
+  }, [pendingActivityFilter, clearPendingActivityFilter]);
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [detailTx, setDetailTx] = useState<Transaction | null>(null);
   const [pipelinePct, setPipelinePct] = useState<number | null>(null);

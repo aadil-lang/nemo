@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { BudgetRingChart } from '../components/BudgetRingChart';
+import { CashFlowWhatIfCard } from '../components/CashFlowWhatIfCard';
 import { CategoryIconBadge } from '../components/CategoryIconBadge';
 import {
   AnimatedProgressBar,
@@ -19,12 +20,20 @@ import {
   StateBanner,
   triggerCalmHaptic,
 } from '../components/DesignPrimitives';
+import { CompanionStage } from '../components/CompanionStage';
 import { NemoCharacter } from '../components/NemoCharacter';
-import { selectPlanNemoState } from '../services/character/nemoCharacterMotion';
+import {
+  buildHomeCompanionAccessibilityLabel,
+  selectPlanCoachingStrip,
+  selectPlanNemoState,
+} from '../services/character/nemoCharacterMotion';
 import { SegmentedControl, SegmentedOption } from '../components/SegmentedControl';
 import {
   computeSavingsGoalProgress,
   getOverallBudgetSummary,
+  parseCurrencyInput,
+  simulateCategoryBudget,
+  simulateGoalContribution,
 } from '../services/finance/financeEngine';
 import {
   COUNTRIES,
@@ -60,6 +69,8 @@ export function PlanScreen() {
     availableToSpend,
     budgetStatuses,
     currentPeriodLabel,
+    openActivityWithFilter,
+    openNemoWithPrompt,
     addIncomeSource,
     updateIncomeSource,
     deleteIncomeSource,
@@ -110,6 +121,11 @@ export function PlanScreen() {
 
   const [contribGoalId, setContribGoalId] = useState<string | null>(null);
   const [contribAmount, setContribAmount] = useState('');
+  const [whatIfGoalId, setWhatIfGoalId] = useState<string | null>(null);
+  const [whatIfMonthlyInput, setWhatIfMonthlyInput] = useState('');
+  const [whatIfBudgetId, setWhatIfBudgetId] = useState<string | null>(null);
+  const [whatIfBudgetInput, setWhatIfBudgetInput] = useState('');
+  const [showCashFlowWhatIf, setShowCashFlowWhatIf] = useState(false);
 
   const [accountModal, setAccountModal] = useState(false);
   const [accName, setAccName] = useState('');
@@ -277,13 +293,118 @@ export function PlanScreen() {
         />
       </View>
 
-      {celebrationMsg ? (
-        <StateBanner
-          kind="success"
-          title="Milestone Celebration"
-          message={celebrationMsg}
-          actionLabel="Dismiss"
-          onAction={() => setCelebrationMsg(null)}
+      {(() => {
+        const overBudgetCategories = budgetStatuses
+          .filter((b) => b.status === 'over_budget' && b.budget.category !== 'overall')
+          .map((b) => b.budget.category);
+        const strip = selectPlanCoachingStrip({ celebrationMsg, overBudgetCategories });
+        if (!strip) return null;
+        return (
+          <CompanionStage
+            variant="strip"
+            state={strip.state}
+            title={strip.title}
+            message={strip.message}
+            onPress={
+              strip.prompt
+                ? () => openNemoWithPrompt(strip.prompt!)
+                : () => setCelebrationMsg(null)
+            }
+            accessibilityLabel={
+              strip.prompt
+                ? buildHomeCompanionAccessibilityLabel(strip.message)
+                : `Nemo: ${strip.message}. Tap to dismiss.`
+            }
+          />
+        );
+      })()}
+
+      <Card style={{ gap: 8, padding: 12 }}>
+        <Text style={[theme.typography.caption, { fontWeight: '700', color: theme.colors.textSecondary }]}>
+          WHAT IF? SCENARIOS
+        </Text>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Pressable
+            onPress={() => setShowCashFlowWhatIf((v) => !v)}
+            accessibilityRole="button"
+            accessibilityLabel="Explore Cash Flow What If scenario"
+            style={{
+              flex: 1,
+              borderWidth: 1,
+              borderRadius: 12,
+              paddingVertical: 10,
+              alignItems: 'center',
+              borderColor: showCashFlowWhatIf ? theme.colors.primary : theme.colors.border,
+              backgroundColor: showCashFlowWhatIf ? theme.colors.primaryTint : theme.colors.background,
+            }}
+          >
+            <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+              Cash Flow
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              setShowCashFlowWhatIf(false);
+              setSection('budgets');
+              if (categoryBudgets[0]) {
+                setWhatIfBudgetId(categoryBudgets[0].budget.id);
+                setWhatIfBudgetInput(String(categoryBudgets[0].budget.monthlyLimit));
+              }
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Explore Budget What If scenario"
+            style={{
+              flex: 1,
+              borderWidth: 1,
+              borderRadius: 12,
+              paddingVertical: 10,
+              alignItems: 'center',
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.background,
+            }}
+          >
+            <Text style={[theme.typography.caption, { color: theme.colors.textPrimary, fontWeight: '600' }]}>
+              Budgets
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              setShowCashFlowWhatIf(false);
+              setSection('goals');
+              if (savingsGoals[0]) {
+                const p = computeSavingsGoalProgress(savingsGoals[0]);
+                setWhatIfGoalId(savingsGoals[0].id);
+                setWhatIfMonthlyInput(
+                  p.requiredMonthlyContribution > 0 ? String(p.requiredMonthlyContribution) : '',
+                );
+              }
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Explore Goal What If scenario"
+            style={{
+              flex: 1,
+              borderWidth: 1,
+              borderRadius: 12,
+              paddingVertical: 10,
+              alignItems: 'center',
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.background,
+            }}
+          >
+            <Text style={[theme.typography.caption, { color: theme.colors.textPrimary, fontWeight: '600' }]}>
+              Goals
+            </Text>
+          </Pressable>
+        </View>
+      </Card>
+
+      {showCashFlowWhatIf ? (
+        <CashFlowWhatIfCard
+          accounts={accounts}
+          currency={profile.currency}
+          locale={profile.locale}
+          onAskNemo={openNemoWithPrompt}
+          onClose={() => setShowCashFlowWhatIf(false)}
         />
       ) : null}
 
@@ -386,6 +507,46 @@ export function PlanScreen() {
                         <View style={{ flexDirection: 'row', gap: 12 }}>
                           <Pressable
                             onPress={() => {
+                              if (whatIfBudgetId === b.budget.id) {
+                                setWhatIfBudgetId(null);
+                              } else {
+                                setWhatIfBudgetId(b.budget.id);
+                                setWhatIfBudgetInput(String(b.budget.monthlyLimit));
+                              }
+                            }}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Toggle What If simulator for ${b.budget.category} budget`}
+                          >
+                            <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                              {whatIfBudgetId === b.budget.id ? 'Hide' : 'What If?'}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={() => openActivityWithFilter('expenses')}
+                            accessibilityRole="button"
+                            accessibilityLabel={`View ${b.budget.category} expenses in Activity`}
+                          >
+                            <Text style={[theme.typography.caption, { color: theme.colors.primary }]}>
+                              Expenses
+                            </Text>
+                          </Pressable>
+                          {b.status === 'over_budget' || b.status === 'attention' ? (
+                            <Pressable
+                              onPress={() =>
+                                openNemoWithPrompt(
+                                  `Help me understand my ${b.budget.category} budget spending (${b.utilizationPct}% used this period).`,
+                                )
+                              }
+                              accessibilityRole="button"
+                              accessibilityLabel={`Ask Nemo about ${b.budget.category} budget`}
+                            >
+                              <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                                Ask Nemo
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          <Pressable
+                            onPress={() => {
                               setBudCat(b.budget.category);
                               setBudLimit(String(b.budget.monthlyLimit));
                               setFormErr(null);
@@ -403,6 +564,96 @@ export function PlanScreen() {
                           </Pressable>
                         </View>
                       </View>
+                      {whatIfBudgetId === b.budget.id ? (() => {
+                        const parsed = parseCurrencyInput(whatIfBudgetInput);
+                        const sim = simulateCategoryBudget({
+                          currentLimit: b.budget.monthlyLimit,
+                          hypotheticalLimit: whatIfBudgetInput.trim() === '' ? 0 : (parsed ?? -1),
+                          spent: b.spent,
+                          currency: profile.currency,
+                          overallBudgetLimit: overallBudget?.budget.monthlyLimit ?? null,
+                        });
+                        return (
+                          <View
+                            style={{
+                              marginTop: 6,
+                              padding: 10,
+                              borderRadius: 12,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.background,
+                              gap: 8,
+                            }}
+                          >
+                            <Text style={[theme.typography.caption, { fontWeight: '700', color: theme.colors.textPrimary }]}>
+                              What If? Category Budget (Projected Allocation)
+                            </Text>
+                            <TextInput
+                              value={whatIfBudgetInput}
+                              onChangeText={setWhatIfBudgetInput}
+                              keyboardType="numeric"
+                              placeholder="Hypothetical budget limit"
+                              placeholderTextColor={theme.colors.textMuted}
+                              accessibilityLabel={`Hypothetical budget limit for ${b.budget.category}`}
+                              style={{
+                                borderWidth: 1,
+                                borderColor: theme.colors.borderStrong,
+                                borderRadius: 10,
+                                paddingHorizontal: 10,
+                                paddingVertical: 8,
+                                color: theme.colors.textPrimary,
+                                backgroundColor: theme.colors.surface,
+                              }}
+                            />
+                            {sim.status === 'invalid_input' ? (
+                              <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
+                                Enter a valid non-negative amount (no scientific notation).
+                              </Text>
+                            ) : sim.status === 'zero_budget' ? (
+                              <Text style={theme.typography.caption}>
+                                At {formatMoney(0, profile.currency, profile.locale)}, actual spending ({formatMoney(sim.spent, profile.currency, profile.locale)}) leaves {formatMoney(sim.hypotheticalRemaining, profile.currency, profile.locale)}.
+                              </Text>
+                            ) : (
+                              <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                                {sim.utilizationPct}% used ·{' '}
+                                {sim.hypotheticalRemaining >= 0
+                                  ? `${formatMoney(sim.hypotheticalRemaining, profile.currency, profile.locale)} left`
+                                  : `${formatMoney(Math.abs(sim.hypotheticalRemaining), profile.currency, profile.locale)} over`}
+                                {sim.limitDelta !== 0
+                                  ? ` (${sim.limitDelta > 0 ? '+' : ''}${formatMoney(sim.limitDelta, profile.currency, profile.locale)} vs current)`
+                                  : ' (same as current)'}
+                              </Text>
+                            )}
+                            <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                              {sim.disclosure}
+                            </Text>
+                            <View style={{ flexDirection: 'row', gap: 14 }}>
+                              <Pressable
+                                onPress={() => setWhatIfBudgetInput(String(b.budget.monthlyLimit))}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Reset ${b.budget.category} budget simulation`}
+                              >
+                                <Text style={[theme.typography.caption, { color: theme.colors.textSecondary, fontWeight: '600' }]}>
+                                  Reset
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                onPress={() =>
+                                  openNemoWithPrompt(
+                                    `Help me evaluate changing my "${b.budget.category}" budget from ${formatMoney(b.budget.monthlyLimit, profile.currency, profile.locale)} to ${formatMoney(sim.hypotheticalLimit, profile.currency, profile.locale)} (actual spending: ${formatMoney(sim.spent, profile.currency, profile.locale)}).`,
+                                  )
+                                }
+                                accessibilityRole="button"
+                                accessibilityLabel={`Ask Nemo about ${b.budget.category} budget simulation`}
+                              >
+                                <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                                  Ask Nemo
+                                </Text>
+                              </Pressable>
+                            </View>
+                          </View>
+                        );
+                      })() : null}
                     </Card>
                   );
                 })
@@ -461,23 +712,150 @@ export function PlanScreen() {
                       {formatLocalDate(goal.targetDate, profile.locale)}
                     </Text>
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 }}>
-                      <Pressable
-                        onPress={() => {
-                          setContribGoalId(goal.id);
-                          setContribAmount('');
-                          setFormErr(null);
-                        }}
-                      >
-                        <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '700' }]}>
-                          + Add Savings
-                        </Text>
-                      </Pressable>
+                      <View style={{ flexDirection: 'row', gap: 14 }}>
+                        <Pressable
+                          onPress={() => {
+                            setContribGoalId(goal.id);
+                            setContribAmount('');
+                            setFormErr(null);
+                          }}
+                        >
+                          <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '700' }]}>
+                            + Add Savings
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => {
+                            if (whatIfGoalId === goal.id) {
+                              setWhatIfGoalId(null);
+                            } else {
+                              setWhatIfGoalId(goal.id);
+                              setWhatIfMonthlyInput(
+                                p.requiredMonthlyContribution > 0
+                                  ? String(p.requiredMonthlyContribution)
+                                  : '',
+                              );
+                            }
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Toggle What If simulator for ${goal.title}`}
+                        >
+                          <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                            {whatIfGoalId === goal.id ? 'Hide What If?' : 'What If?'}
+                          </Text>
+                        </Pressable>
+                      </View>
                       <Pressable onPress={() => deleteSavingsGoal(goal.id)}>
                         <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
                           Delete
                         </Text>
                       </Pressable>
                     </View>
+                    {whatIfGoalId === goal.id ? (() => {
+                      const parsedInput = Number(whatIfMonthlyInput.trim());
+                      const sim = simulateGoalContribution(
+                        goal,
+                        whatIfMonthlyInput.trim() === '' ? 0 : parsedInput,
+                        {
+                          baselineMonthlyContribution:
+                            p.requiredMonthlyContribution > 0 ? p.requiredMonthlyContribution : null,
+                        },
+                      );
+                      return (
+                        <View
+                          style={{
+                            marginTop: 8,
+                            padding: 10,
+                            borderRadius: 12,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.background,
+                            gap: 8,
+                          }}
+                        >
+                          <Text style={[theme.typography.caption, { fontWeight: '700', color: theme.colors.textPrimary }]}>
+                            What If? Monthly Contribution (Projected)
+                          </Text>
+                          <TextInput
+                            value={whatIfMonthlyInput}
+                            onChangeText={setWhatIfMonthlyInput}
+                            keyboardType="numeric"
+                            placeholder="Hypothetical monthly amount"
+                            placeholderTextColor={theme.colors.textMuted}
+                            accessibilityLabel={`Hypothetical monthly contribution for ${goal.title}`}
+                            style={{
+                              borderWidth: 1,
+                              borderColor: theme.colors.borderStrong,
+                              borderRadius: 10,
+                              paddingHorizontal: 10,
+                              paddingVertical: 8,
+                              color: theme.colors.textPrimary,
+                              backgroundColor: theme.colors.surface,
+                            }}
+                          />
+                          {sim.status === 'already_achieved' ? (
+                            <Text style={theme.typography.caption}>
+                              This goal is already at or above its target amount.
+                            </Text>
+                          ) : sim.status === 'invalid_input' ? (
+                            <Text style={[theme.typography.caption, { color: theme.colors.negativeText }]}>
+                              Enter a valid non-negative monthly amount to project completion.
+                            </Text>
+                          ) : sim.status === 'zero_contribution' ? (
+                            <Text style={theme.typography.caption}>
+                              At {formatMoney(0, profile.currency, profile.locale)}/mo, remaining balance ({formatMoney(sim.remainingAmount, profile.currency, profile.locale)}) has no projected completion date.
+                            </Text>
+                          ) : sim.status === 'overflow' ? (
+                            <Text style={theme.typography.caption}>
+                              This amount exceeds the 100-year projection limit.
+                            </Text>
+                          ) : (
+                            <Text style={[theme.typography.caption, theme.typography.numeric]}>
+                              Estimated completion: {sim.estimatedMonthsToComplete}{' '}
+                              {sim.estimatedMonthsToComplete === 1 ? 'month' : 'months'}
+                              {sim.monthDeltaVsBaseline !== null && sim.monthDeltaVsBaseline !== 0
+                                ? ` (${sim.monthDeltaVsBaseline < 0 ? `${Math.abs(sim.monthDeltaVsBaseline)} mo sooner` : `${sim.monthDeltaVsBaseline} mo later`} than target pace)`
+                                : sim.baselineMonthlyContribution !== null
+                                  ? ' (matches target pace)'
+                                  : ' (baseline unavailable)'}
+                            </Text>
+                          )}
+                          <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                            {sim.disclosure}
+                          </Text>
+                          <View style={{ flexDirection: 'row', gap: 14 }}>
+                            <Pressable
+                              onPress={() =>
+                                setWhatIfMonthlyInput(
+                                  p.requiredMonthlyContribution > 0
+                                    ? String(p.requiredMonthlyContribution)
+                                    : '',
+                                )
+                              }
+                              accessibilityRole="button"
+                              accessibilityLabel="Reset What If simulation"
+                            >
+                              <Text style={[theme.typography.caption, { color: theme.colors.textSecondary, fontWeight: '600' }]}>
+                                Reset
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() =>
+                                openNemoWithPrompt(
+                                  `Help me evaluate contributing ${formatMoney(sim.hypotheticalMonthlyContribution, profile.currency, profile.locale)}/month toward "${goal.title}" (estimated ${sim.estimatedMonthsToComplete ?? 'unknown'} months at 0% return).`,
+                                )
+                              }
+                              accessibilityRole="button"
+                              accessibilityLabel={`Ask Nemo about ${goal.title} simulation`}
+                            >
+                              <Text style={[theme.typography.caption, { color: theme.colors.primary, fontWeight: '600' }]}>
+                                Ask Nemo
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      );
+                    })() : null}
                   </Card>
                 );
               })

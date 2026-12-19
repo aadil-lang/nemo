@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { BudgetRingChart } from '../components/BudgetRingChart';
 import { CategoryIconBadge } from '../components/CategoryIconBadge';
+import { MoneyFlowSummary } from '../components/MoneyFlowSummary';
 import {
   AnimatedNumber,
   AnimatedProgressBar,
@@ -17,8 +18,12 @@ import {
   ProvenanceBadge,
   StateBanner,
 } from '../components/DesignPrimitives';
+import { CompanionStage } from '../components/CompanionStage';
 import { NemoCharacter } from '../components/NemoCharacter';
-import { selectDashboardNemoState } from '../services/character/nemoCharacterMotion';
+import {
+  buildHomeCompanionAccessibilityLabel,
+  selectDashboardNemoState,
+} from '../services/character/nemoCharacterMotion';
 import { QuickMode } from '../components/QuickActionsModal';
 import {
   computeCategorySpendingBreakdown,
@@ -46,6 +51,7 @@ export function HomeScreen({
     insights,
     currentPeriodLabel,
     setActiveTab,
+    openActivityWithFilter,
     reopenOnboarding,
     globalNemoState,
     workspaceSnapshotStatus,
@@ -348,22 +354,23 @@ export function HomeScreen({
         </Animated.View>
       ) : null}
 
-      {/* Companion presentation stays secondary to the financial answer */}
-      <Pressable
-        onPress={() => setActiveTab('Nemo')}
-        accessibilityRole="button"
-        accessibilityLabel="Open Nemo"
-      >
-        <NemoCharacter
-          state={contextualNemoState}
-          presentation="compact"
-          message={
-            availableToSpend.sufficiencyStatus === 'insufficient'
-              ? 'I can help you add the information needed for a safe estimate.'
-              : contextualMessage
-          }
-        />
-      </Pressable>
+      {/* Companion stage integrated with contextual takeaway */}
+      {(() => {
+        const companionMessage =
+          availableToSpend.sufficiencyStatus === 'insufficient'
+            ? 'I can help you add the information needed for a safe estimate.'
+            : contextualMessage;
+        return (
+          <CompanionStage
+            variant="strip"
+            state={contextualNemoState}
+            title="Nemo"
+            message={companionMessage}
+            onPress={() => setActiveTab('Nemo')}
+            accessibilityLabel={buildHomeCompanionAccessibilityLabel(companionMessage)}
+          />
+        );
+      })()}
 
       {/* Incomplete Onboarding Banner */}
       {workspace.onboarding.allowDashboardWithIncomplete &&
@@ -376,6 +383,20 @@ export function HomeScreen({
           onAction={reopenOnboarding}
         />
       ) : null}
+
+      {/* Interactive Money Flow */}
+      <Animated.View style={entranceStyle}>
+        <MoneyFlowSummary
+          transactions={workspace.transactions}
+          incomeSources={workspace.incomeSources}
+          periodStartIso={period.startIso}
+          periodEndIso={period.endIso}
+          currency={currency}
+          locale={locale}
+          periodLabel={currentPeriodLabel}
+          onDrillDownActivity={openActivityWithFilter}
+        />
+      </Animated.View>
 
       {/* Overall Monthly Budget Ring */}
       {overallBudget ? <Animated.View style={entranceStyle}>

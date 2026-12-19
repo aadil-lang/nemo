@@ -16,6 +16,46 @@ import type {
 export type AgentOperatingMode = 'onboarding' | 'companion';
 export type WorkflowEntryPoint = 'conversation' | 'onboarding' | 'notification';
 
+export interface ScenarioContextPayload {
+  scenarioId: string;
+  scenarioType: 'cash_flow';
+  version: number;
+  assumptions: {
+    openingCash: number | null;
+    monthlyIncome: number | null;
+    monthlyExpenses: number | null;
+    monthlySavings: number;
+    months: number;
+    currency: string;
+    incomeOverride: { amount: number; durationMonths: number } | null;
+    oneTimeExpense: { month: number; amount: number } | null;
+  };
+  resultSummary: {
+    status: 'projected' | 'insufficient_baseline' | 'invalid_input' | 'overflow';
+    endingCash: number | null;
+    hasProjectedShortfall: boolean;
+    firstShortfallMonth: number | null;
+    disclosure: string;
+  };
+}
+
+export interface ScenarioProposalPayload {
+  proposalId: string;
+  scenarioId: string;
+  baseVersion: number;
+  label: string;
+  patch: {
+    openingCash?: number | null;
+    monthlyIncome?: number | null;
+    monthlyExpenses?: number | null;
+    monthlySavings?: number;
+    months?: number;
+    incomeOverride?: { amount: number; durationMonths: number } | null;
+    oneTimeExpense?: { month: number; amount: number } | null;
+  };
+  explanation: string;
+}
+
 export type ProposalOutcomeStatus = 'confirmed' | 'rejected' | 'pending' | 'invalidated' | 'not_found' | 'unknown';
 
 export interface ProposalOutcomeResponse {
@@ -56,6 +96,7 @@ export interface AgentTurnRequest {
     summary?: string;
     payload?: Record<string, unknown>;
   };
+  scenarioContext?: ScenarioContextPayload;
 }
 
 export interface AgentTurnResponse {
@@ -72,6 +113,7 @@ export interface AgentTurnResponse {
     provenance: DataProvenance;
   }>;
   pendingProposal?: VersionedProposalRecord;
+  scenarioProposal?: ScenarioProposalPayload;
   extractedOnboardingPatch?: Partial<OnboardingState['draft']>;
   interruptedForApproval: boolean;
   executionOutcome?: 'confirmed' | 'already_confirmed' | 'cancelled';

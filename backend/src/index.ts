@@ -9,6 +9,7 @@ import { createSupabaseAgentDependencies } from './agent/supabaseAdapter';
 import { buildConversationGraph, resumeApproval } from './agent/conversationGraph';
 import { createGeminiOnboardingAdapter } from './agent/geminiOnboarding';
 import { createGroqOnboardingAdapter } from './agent/groqOnboarding';
+import { createGeminiScenarioAdapter, createGroqScenarioAdapter } from './agent/scenarioLlm';
 import { Command } from '@langchain/langgraph';
 
 async function main() {
@@ -37,10 +38,16 @@ async function main() {
       const onboardingProvider = env.onboardingProvider === 'groq'
         ? createGroqOnboardingAdapter({ apiKey: env.groqApiKey, model: env.groqModel, timeoutMs: env.groqTimeoutMs })
         : createGeminiOnboardingAdapter({ apiKey: env.geminiApiKey, model: env.geminiModel, timeoutMs: env.geminiTimeoutMs });
+      const scenarioLlm =
+        env.onboardingProvider === 'groq' && env.groqApiKey
+          ? createGroqScenarioAdapter({ apiKey: env.groqApiKey, model: env.groqModel, timeoutMs: env.groqTimeoutMs })
+          : env.geminiApiKey
+            ? createGeminiScenarioAdapter({ apiKey: env.geminiApiKey, model: env.geminiModel, timeoutMs: env.geminiTimeoutMs })
+            : undefined;
       const threadId = resolveUserScopedThreadId(auth.userId, request.threadId);
       const scopedRequest = { ...request, threadId };
       const checkpointer = await checkpointerPromise;
-      const graph = buildConversationGraph({ ...deps, onboarding: onboardingProvider }, checkpointer);
+      const graph = buildConversationGraph({ ...deps, onboarding: onboardingProvider, scenarioLlm }, checkpointer);
       const config = { configurable: { thread_id: threadId } };
       let result;
       if (request.action === 'approve_proposal' || request.action === 'reject_proposal') {

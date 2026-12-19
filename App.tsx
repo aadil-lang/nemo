@@ -23,6 +23,7 @@ import {
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StateBanner, triggerCalmHaptic } from './src/components/DesignPrimitives';
 import { QuickActionsModal, QuickMode } from './src/components/QuickActionsModal';
+import { SimulationWorkspaceModal } from './src/components/SimulationWorkspaceModal';
 import { ActivityScreen } from './src/screens/ActivityScreen';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { HomeScreen } from './src/screens/HomeScreen';
@@ -302,7 +303,7 @@ function ShellContent({
           styles.tabBar,
           {
             backgroundColor: theme.colors.tabBarBg,
-            borderTopColor: theme.colors.border,
+            borderColor: theme.colors.border,
           },
         ]}
       >
@@ -318,7 +319,13 @@ function ShellContent({
               accessibilityRole="tab"
               accessibilityState={{ selected: focused }}
               accessibilityLabel={tab.label}
-              style={styles.tabItem}
+              style={[
+                styles.tabItem,
+                focused && {
+                  backgroundColor: theme.colors.primaryTint,
+                  borderRadius: 20,
+                },
+              ]}
             >
               <Ionicons
                 name={focused ? tab.activeIcon : tab.icon}
@@ -342,6 +349,7 @@ function ShellContent({
       </View>
 
       <QuickActionsModal visible={quickOpen} initialMode={quickMode} onClose={onCloseQuick} />
+      <SimulationWorkspaceModal />
     </SafeAreaView>
   );
 }
@@ -380,13 +388,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  tabBar: {
-    flexDirection: 'row',
-    borderTopWidth: 1,
-    paddingTop: 6,
-    paddingBottom: 8,
-    minHeight: 62,
-  },
   cachedSnapshotStrip: {
     marginHorizontal: 12,
     marginTop: 6,
@@ -399,6 +400,20 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 7,
+  },
+  tabBar: {
+    flexDirection: 'row',
+    marginHorizontal: 14,
+    marginBottom: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 28,
+    borderWidth: 1,
+    shadowColor: '#142322',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.08,
+    shadowRadius: 16,
+    elevation: 6,
   },
   tabItem: {
     flex: 1,

@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { computeAvailableToSpend, FinanceSnapshotInput } from '../../../src/services/finance/financeEngine';
 import { formatMoney } from '../../../src/services/globalisation/locale';
 import { CurrencyCode, DataProvenance, NemoState, PendingMutationProposal } from '../../../src/types/domain';
-import { AgentTurnRequest, AgentTurnResponse, ProposalOutcomeResponse, VersionedProposalRecord, createVersionedProposal, reviseProposalVersion } from '../../../src/services/ai/agentContracts';
+import type { ScenarioLlmAdapter } from './scenarioLlm';
+import { AgentTurnRequest, AgentTurnResponse, ProposalOutcomeResponse, ScenarioContextPayload, ScenarioProposalPayload, VersionedProposalRecord, createVersionedProposal, reviseProposalVersion } from '../../../src/services/ai/agentContracts';
 
 export interface AgentContext extends FinanceSnapshotInput {
   userId: string;
@@ -28,6 +29,7 @@ export interface AgentTurnPersistence {
 export interface AgentCoreDependencies {
   context: (userId: string) => Promise<AgentContext>;
   persistence: AgentTurnPersistence;
+  scenarioLlm?: ScenarioLlmAdapter;
   now?: () => Date;
 }
 
@@ -109,12 +111,116 @@ export async function runAgentTurn(request: AgentTurnRequest, userId: string, de
   let replyText = 'I can help you understand your money, check Available-to-Spend, or prepare a change for your confirmation.';
   let facts: AgentTurnResponse['groundedFacts'] = [];
   let proposal: VersionedProposalRecord | undefined;
-  if (/available.?to.?spend|safe to spend|how much can i spend/.test(lower)) ({ replyText, facts } = groundedAvailable(context));
+  let scenarioProposal: ScenarioProposalPayload | undefined;
+
+  if (request.scenarioContext) {
+    const sc = request.scenarioContext;
+    if (deps.scenarioLlm) {
+      const llmReply = await deps.scenarioLlm.respond({
+        message: request.message,
+        scenarioContext: sc,
+      });
+      replyText = llmReply.replyText;
+      scenarioProposal = llmReply.scenarioProposal;
+      facts = [
+        { label: 'Scenario Version', value: `v${sc.version} (${sc.assumptions.months} mo)`, provenance: 'calculated' },
+      ];
+    } else {
+      const scenarioReply = handleScenarioTurn(request.message, sc);
+      replyText = scenarioReply.replyText;
+      facts = scenarioReply.facts;
+      scenarioProposal = scenarioReply.scenarioProposal;
+    }
+  } else if (/available.?to.?spend|safe to spend|how much can i spend/.test(lower)) ({ replyText, facts } = groundedAvailable(context));
   else if (/\b(add|log|record|save|set|create|contribute|put)\b/.test(lower) && /\b(expense|spent|spend|purchase|income|salary|earned|budget|limit|goal|target|savings)\b/.test(lower)) {
     proposal = proposalFor(request.message, userId, messageId, context.profile.currency) ?? undefined;
     replyText = proposal ? `I’ve prepared this change: ${proposal.summary}. Please confirm before I save it.` : 'What amount should I use? Please include the amount and what it is for.';
   }
   const assistantId = crypto.randomUUID();
   await deps.persistence.saveMessage({ id: assistantId, userId, role: 'nemo', content: replyText, nemoState: proposal ? 'thinking' : 'idle', followUpSuggestions: ['What is my Available-to-Spend?', 'Which budgets need attention?'], groundedFacts: facts, proposal });
-  return { threadId: request.threadId || `${userId}:default`, graphVersion: '2026-12-17.v1', userMessageId: messageId, assistantMessageId: assistantId, replyText, nemoState: proposal ? 'thinking' : 'idle', followUpSuggestions: ['What is my Available-to-Spend?', 'Which budgets need attention?'], groundedFacts: facts, pendingProposal: proposal, interruptedForApproval: Boolean(proposal) };
+  return { threadId: request.threadId || `${userId}:default`, graphVersion: '2026-12-17.v1', userMessageId: messageId, assistantMessageId: assistantId, replyText, nemoState: proposal ? 'thinking' : 'idle', followUpSuggestions: ['What is my Available-to-Spend?', 'Which budgets need attention?'], groundedFacts: facts, pendingProposal: proposal, scenarioProposal, interruptedForApproval: Boolean(proposal) };
+}
+
+function handleScenarioTurn(
+  rawMessage: string,
+  sc: ScenarioContextPayload,
+): {
+  replyText: string;
+  facts: AgentTurnResponse['groundedFacts'];
+  scenarioProposal?: ScenarioProposalPayload;
+} {
+  const lower = rawMessage.trim().toLowerCase();
+  const cur = (sc.assumptions.currency === 'USD' || sc.assumptions.currency === 'EUR' || sc.assumptions.currency === 'GBP'
+    ? sc.assumptions.currency
+    : 'INR') as CurrencyCode;
+  const facts: AgentTurnResponse['groundedFacts'] = [
+    { label: 'Scenario Version', value: `v${sc.version} (${sc.assumptions.months} mo)`, provenance: 'calculated' },
+  ];
+  if (sc.resultSummary.endingCash !== null) {
+    facts.push({
+      label: 'Projected Ending Cash',
+      value: formatMoney(sc.resultSummary.endingCash, cur, 'en-IN'),
+      provenance: 'estimated',
+    });
+  }
+
+  const breakMatch = lower.match(/(\d+)\s*[- ]?\s*month[s]?\s*(?:career\s*)?break|break\s*(?:for|of)\s*(\d+)\s*month/);
+  if (breakMatch) {
+    const dur = Number(breakMatch[1] ?? breakMatch[2]);
+    if (Number.isInteger(dur) && dur >= 1 && dur <= sc.assumptions.months) {
+      return {
+        replyText: `I can test a ${dur}-month career break on this simulation. Please confirm if you’d like me to apply it — nothing changes until you approve.`,
+        facts,
+        scenarioProposal: {
+          proposalId: crypto.randomUUID(),
+          scenarioId: sc.scenarioId,
+          baseVersion: sc.version,
+          label: `Set career break duration to ${dur} ${dur === 1 ? 'month' : 'months'} (0 income)`,
+          patch: { incomeOverride: { amount: 0, durationMonths: dur } },
+          explanation: 'Updates the hypothetical income-interruption duration only; real financial records are untouched.',
+        },
+      };
+    }
+    return {
+      replyText: `Please choose a break duration between 1 and ${sc.assumptions.months} months for this projection.`,
+      facts,
+    };
+  }
+
+  const expenseMatch = lower.match(/expense[s]?\s*(?:to|of|=)?\s*([\d,]+(?:\.\d{1,2})?)/);
+  if (expenseMatch) {
+    const val = Number(expenseMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(val) && val >= 0) {
+      return {
+        replyText: `I’ve prepared a hypothetical change to set monthly expenses to ${formatMoney(val, cur, 'en-IN')}. Confirm to recalculate the projection.`,
+        facts,
+        scenarioProposal: {
+          proposalId: crypto.randomUUID(),
+          scenarioId: sc.scenarioId,
+          baseVersion: sc.version,
+          label: `Set monthly expenses to ${formatMoney(val, cur, 'en-IN')}`,
+          patch: { monthlyExpenses: val },
+          explanation: 'Hypothetical assumption update only; does not change recorded transactions or budgets.',
+        },
+      };
+    }
+  }
+
+  if (sc.resultSummary.status === 'insufficient_baseline') {
+    return {
+      replyText: 'Your career-break simulation is missing opening cash, monthly income, or monthly expenses. Add those assumptions in the workspace and I’ll walk through the projection with you.',
+      facts,
+    };
+  }
+  if (sc.resultSummary.hasProjectedShortfall) {
+    return {
+      replyText: `Based on your current simulation (v${sc.version}), projected liquid cash hits a shortfall in Month ${sc.resultSummary.firstShortfallMonth}. We can explore a shorter break or lower monthly expenses — remember this is a scenario estimate, not an actual overdraft.`,
+      facts,
+    };
+  }
+  const ending = sc.resultSummary.endingCash !== null ? formatMoney(sc.resultSummary.endingCash, cur, 'en-IN') : 'available';
+  return {
+    replyText: `Based on your current simulation (v${sc.version}), your projected liquid cash stays positive over ${sc.assumptions.months} months and ends around ${ending}. ${sc.resultSummary.disclosure}`,
+    facts,
+  };
 }

@@ -9,6 +9,7 @@ import React, {
   useState,
 } from 'react';
 import { orchestrateNemoReply } from '../services/ai/nemoOrchestrator';
+import { AgentTurnResponse, ScenarioContextPayload } from '../services/ai/agentContracts';
 import {
   AgentTurnError,
   getProposalOutcome,
@@ -50,6 +51,13 @@ import {
   type NemoMessageDraft,
   type TransactionDraft,
 } from '../services/continuity/continuityContracts';
+import {
+  ActiveScenarioState,
+  createCareerBreakScenario,
+  ScenarioAssumptionPatch,
+  updateActiveScenarioAssumptions,
+} from '../services/finance/activeScenario';
+import { computeActualVerifiedBalance } from '../services/finance/financeEngine';
 import { generateUuid } from '../utils/uuid';
 import {
   AvailableToSpendBreakdown,
@@ -132,6 +140,19 @@ interface NemoContextValue {
   retrySupabaseSync: () => Promise<void>;
   activeTab: PrimaryTab;
   setActiveTab: (tab: PrimaryTab) => void;
+  pendingActivityFilter: import('../services/finance/activityHelpers').ActivityFilterKey | null;
+  openActivityWithFilter: (filter: import('../services/finance/activityHelpers').ActivityFilterKey) => void;
+  clearPendingActivityFilter: () => void;
+  pendingNemoPrompt: string | null;
+  openNemoWithPrompt: (prompt: string) => void;
+  clearPendingNemoPrompt: () => void;
+  activeScenario: ActiveScenarioState | null;
+  openCareerBreakSimulation: (originatingTab?: PrimaryTab) => void;
+  closeSimulationWorkspace: () => void;
+  updateScenarioAssumptions: (
+    expectedVersion: number,
+    patch: ScenarioAssumptionPatch,
+  ) => { ok: true; next: ActiveScenarioState } | { ok: false; reason: 'missing' | 'stale_version' | 'invalid_assumption' };
   globalNemoState: NemoState;
   setGlobalNemoState: (state: NemoState) => void;
   // Derived deterministic metrics
@@ -216,7 +237,10 @@ interface NemoContextValue {
   ) => Promise<void>;
   confirmStatementImport: (jobId: string) => Promise<number>;
   // AI Companion
-  sendNemoPrompt: (prompt: string, options?: { clientMessageId?: string }) => Promise<void>;
+  sendNemoPrompt: (
+    prompt: string,
+    options?: { clientMessageId?: string; scenarioContext?: ScenarioContextPayload },
+  ) => Promise<AgentTurnResponse | void>;
   confirmProposal: (messageId: string, proposal: PendingMutationProposal) => Promise<{ outcome: 'confirmed' | 'already_confirmed'; refreshPending: boolean }>;
   cancelProposal: (messageId: string) => Promise<void>;
   clearChatHistory: () => Promise<void>;
@@ -331,11 +355,96 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
     coordinator.dispatch({ type: 'SET_SYNC_ERROR', error: null });
   }, [coordinator]);
 
+  const [pendingActivityFilter, setPendingActivityFilter] = useState<
+    import('../services/finance/activityHelpers').ActivityFilterKey | null
+  >(null);
+  const [pendingNemoPrompt, setPendingNemoPrompt] = useState<string | null>(null);
+  const [activeScenario, setActiveScenario] = useState<ActiveScenarioState | null>(null);
+
+  useEffect(() => {
+    setActiveScenario((prev) => {
+      if (!prev) return null;
+      if (!session?.userId || prev.userId !== session.userId) return null;
+      return prev;
+    });
+  }, [session?.userId]);
+
   const setActiveTab = useCallback(
     (tab: PrimaryTab) => {
       coordinator.dispatch({ type: 'SET_ACTIVE_TAB', tab });
     },
     [coordinator],
+  );
+
+  const openActivityWithFilter = useCallback(
+    (filter: import('../services/finance/activityHelpers').ActivityFilterKey) => {
+      setPendingActivityFilter(filter);
+      coordinator.dispatch({ type: 'SET_ACTIVE_TAB', tab: 'Activity' });
+    },
+    [coordinator],
+  );
+
+  const clearPendingActivityFilter = useCallback(() => {
+    setPendingActivityFilter(null);
+  }, []);
+
+  const openNemoWithPrompt = useCallback(
+    (prompt: string) => {
+      setPendingNemoPrompt(prompt);
+      coordinator.dispatch({ type: 'SET_ACTIVE_TAB', tab: 'Nemo' });
+    },
+    [coordinator],
+  );
+
+  const clearPendingNemoPrompt = useCallback(() => {
+    setPendingNemoPrompt(null);
+  }, []);
+
+  const openCareerBreakSimulation = useCallback(
+    (originatingTab: PrimaryTab = 'Nemo') => {
+      const userId = session?.userId ?? 'local';
+      const currency = workspace?.profile.currency ?? 'INR';
+      const openingCash = workspace
+        ? computeActualVerifiedBalance(workspace.accounts, currency)
+        : null;
+      setActiveScenario((prev) => {
+        if (prev && prev.userId === userId && prev.scenarioType === 'cash_flow') {
+          return { ...prev, isOpen: true, originatingTab };
+        }
+        return createCareerBreakScenario({
+          scenarioId: generateUuid(),
+          userId,
+          originatingTab,
+          currency,
+          openingCash,
+          monthlyIncome: null,
+          monthlyExpenses: null,
+          monthlySavings: 0,
+        });
+      });
+    },
+    [session?.userId, workspace],
+  );
+
+  const closeSimulationWorkspace = useCallback(() => {
+    setActiveScenario((prev) => (prev ? { ...prev, isOpen: false } : null));
+  }, []);
+
+  const updateScenarioAssumptions = useCallback(
+    (expectedVersion: number, patch: ScenarioAssumptionPatch) => {
+      let outcome:
+        | { ok: true; next: ActiveScenarioState }
+        | { ok: false; reason: 'missing' | 'stale_version' | 'invalid_assumption' } = {
+        ok: false,
+        reason: 'missing',
+      };
+      setActiveScenario((prev) => {
+        outcome = updateActiveScenarioAssumptions(prev, expectedVersion, patch);
+        return outcome.ok ? outcome.next : prev;
+      });
+      return outcome;
+    },
+    [],
   );
 
   const setGlobalNemoState = useCallback(
@@ -1042,7 +1151,10 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendNemoPrompt = useCallback(
-    async (prompt: string, options: { clientMessageId?: string } = {}) => {
+    async (
+      prompt: string,
+      options: { clientMessageId?: string; scenarioContext?: ScenarioContextPayload } = {},
+    ): Promise<AgentTurnResponse | void> => {
       const start = coordinator.getState();
       if (!start.workspace || !start.session || !prompt.trim()) return;
       const epoch = start.authEpoch;
@@ -1121,6 +1233,7 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
             clientMessageId,
             message: userMsg.content,
             mode: 'companion',
+            scenarioContext: options.scenarioContext,
           }, currentSession?.accessToken ?? '', { expectedUserId: userId, refreshSession });
           if (!coordinator.isEpochAndUserCurrent(epoch, userId)) return;
           const nemoMsg: ChatMessage = {
@@ -1147,7 +1260,7 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
             },
             nextGlobalNemoState: remote.nemoState,
           });
-          return;
+          return remote;
         }
         const reply = await orchestrateNemoReply({
           userPrompt: userMsg.content,
@@ -1520,6 +1633,16 @@ export function NemoStoreProvider({ children }: { children: React.ReactNode }) {
     retrySupabaseSync,
     activeTab,
     setActiveTab,
+    pendingActivityFilter,
+    openActivityWithFilter,
+    clearPendingActivityFilter,
+    pendingNemoPrompt,
+    openNemoWithPrompt,
+    clearPendingNemoPrompt,
+    activeScenario,
+    openCareerBreakSimulation,
+    closeSimulationWorkspace,
+    updateScenarioAssumptions,
     globalNemoState,
     setGlobalNemoState,
     ...derived,

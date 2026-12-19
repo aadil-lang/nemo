@@ -20,9 +20,13 @@ import {
   StateBanner,
   triggerCalmHaptic,
 } from '../components/DesignPrimitives';
+import { CompanionStage } from '../components/CompanionStage';
 import { NemoCharacter } from '../components/NemoCharacter';
 import { useVoiceConversation } from '../hooks/useVoiceConversation';
-import { selectChatNemoState } from '../services/character/nemoCharacterMotion';
+import {
+  getNemoHeroBubbleCopy,
+  selectChatNemoState,
+} from '../services/character/nemoCharacterMotion';
 import { buildProposalPresentation } from '../services/ai/proposalPresentation';
 import {
   canSubmitTranscript,
@@ -62,9 +66,19 @@ export function NemoScreen() {
     saveNemoMessageDraft,
     restoreNemoMessageDraft,
     submitNemoMessageDraft,
+    pendingNemoPrompt,
+    clearPendingNemoPrompt,
+    openCareerBreakSimulation,
   } = useNemoStore();
 
   const [input, setInput] = useState('');
+
+  useEffect(() => {
+    if (pendingNemoPrompt) {
+      setInput(pendingNemoPrompt);
+      clearPendingNemoPrompt();
+    }
+  }, [pendingNemoPrompt, clearPendingNemoPrompt]);
   const [sending, setSending] = useState(false);
   const [speakReplies, setSpeakReplies] = useState(false);
   const [languagePref, setLanguagePref] = useState<VoiceLanguagePreference>('auto');
@@ -262,23 +276,35 @@ export function NemoScreen() {
         </View>
 
         {!hasConversation ? (
-          <Card tone="elevated" style={styles.emptyCard}>
-            <Text style={theme.typography.h3}>What would you like to understand?</Text>
-            <Text style={theme.typography.body}>
-              Ask a question in your own words. Nemo will explain what is known and identify uncertainty.
-            </Text>
+          <CompanionStage
+            variant="hero"
+            state={activeState}
+            title="What would you like to understand?"
+            subtitle="Ask a question in your own words. Nemo explains what is known and flags uncertainty."
+            message={getNemoHeroBubbleCopy(activeState)}
+          >
             {lastNemoMsg?.followUpSuggestions?.slice(0, 3).map((suggestion) => (
               <Pressable
                 key={suggestion}
                 onPress={() => submitPrompt(suggestion)}
                 accessibilityRole="button"
                 accessibilityLabel={`Ask Nemo: ${suggestion}`}
-                style={[styles.emptySuggestion, { borderColor: theme.colors.border, backgroundColor: theme.colors.primaryTint }]}
+                style={[styles.emptySuggestion, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface }]}
               >
                 <Text style={[theme.typography.bodyMedium, { color: theme.colors.primary }]}>{suggestion}</Text>
               </Pressable>
             ))}
-          </Card>
+            <Pressable
+              onPress={() => openCareerBreakSimulation('Nemo')}
+              accessibilityRole="button"
+              accessibilityLabel="Launch career break simulation workspace"
+              style={[styles.emptySuggestion, { borderColor: theme.colors.primary, backgroundColor: theme.colors.surface }]}
+            >
+              <Text style={[theme.typography.bodyMedium, { color: theme.colors.primary }]}>
+                Simulate a career break →
+              </Text>
+            </Pressable>
+          </CompanionStage>
         ) : null}
 
         {showVoicePrefs ? (
@@ -287,10 +313,9 @@ export function NemoScreen() {
           </Text>
         ) : null}
 
-        {/* Full Nemo Character Experience */}
+        {/* Voice & Playback Preferences */}
         {showVoicePrefs ? <Card tone="elevated" style={styles.heroCard}>
-          <NemoCharacter state={activeState} presentation="compact" />
-          <Text style={[theme.typography.h2, { marginTop: 8 }]}>Ask Nemo</Text>
+          <Text style={[theme.typography.h2, { marginTop: 4 }]}>Voice & Playback</Text>
           <Text style={[theme.typography.caption, { textAlign: 'center' }]}>
             Grounded in your live figures · Never invents numbers · Always confirms before saving
           </Text>

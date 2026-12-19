@@ -717,6 +717,576 @@ export function computeSavingsGoalProgress(
   };
 }
 
+export type GoalSimulationStatus =
+  | 'projected'
+  | 'already_achieved'
+  | 'zero_contribution'
+  | 'invalid_input'
+  | 'overflow';
+
+export interface GoalContributionSimulationResult {
+  status: GoalSimulationStatus;
+  isEstimate: true;
+  remainingAmount: number;
+  hypotheticalMonthlyContribution: number;
+  baselineMonthlyContribution: number | null;
+  estimatedMonthsToComplete: number | null;
+  baselineMonthsToComplete: number | null;
+  monthDeltaVsBaseline: number | null;
+  disclosure: string;
+}
+
+const MAX_SIMULATION_MONTHS = 1200; // 100-year cap to avoid unreasonable projections
+
+/**
+ * Deterministic goal What If? simulator using integer minor-unit arithmetic.
+ * Convention: equal monthly contributions at 0% interest/returns, rounded up
+ * to whole months (Math.ceil(remainingMinor / monthlyMinor)).
+ * Never mutates the goal or creates transactions.
+ */
+export function simulateGoalContribution(
+  goal: SavingsGoal,
+  hypotheticalMonthlyContribution: number,
+  options: { baselineMonthlyContribution?: number | null } = {},
+): GoalContributionSimulationResult {
+  const currency = goal.currency ?? 'INR';
+  const disclosure = 'Estimate only · 0% interest/returns assumed · Equal monthly contributions';
+
+  if (
+    !Number.isFinite(goal.targetAmount) ||
+    !Number.isFinite(goal.currentAmount) ||
+    goal.targetAmount < 0 ||
+    goal.currentAmount < 0 ||
+    !Number.isFinite(hypotheticalMonthlyContribution) ||
+    hypotheticalMonthlyContribution < 0
+  ) {
+    return {
+      status: 'invalid_input',
+      isEstimate: true,
+      remainingAmount: 0,
+      hypotheticalMonthlyContribution: 0,
+      baselineMonthlyContribution: null,
+      estimatedMonthsToComplete: null,
+      baselineMonthsToComplete: null,
+      monthDeltaVsBaseline: null,
+      disclosure,
+    };
+  }
+
+  let targetMinor: number;
+  let currentMinor: number;
+  let monthlyMinor: number;
+  try {
+    targetMinor = toMinorUnits(goal.targetAmount, currency);
+    currentMinor = toMinorUnits(goal.currentAmount, currency);
+    monthlyMinor = toMinorUnits(hypotheticalMonthlyContribution, currency);
+  } catch {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      remainingAmount: 0,
+      hypotheticalMonthlyContribution: 0,
+      baselineMonthlyContribution: null,
+      estimatedMonthsToComplete: null,
+      baselineMonthsToComplete: null,
+      monthDeltaVsBaseline: null,
+      disclosure,
+    };
+  }
+
+  if (
+    !Number.isSafeInteger(targetMinor) ||
+    !Number.isSafeInteger(currentMinor) ||
+    !Number.isSafeInteger(monthlyMinor)
+  ) {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      remainingAmount: 0,
+      hypotheticalMonthlyContribution: 0,
+      baselineMonthlyContribution: null,
+      estimatedMonthsToComplete: null,
+      baselineMonthsToComplete: null,
+      monthDeltaVsBaseline: null,
+      disclosure,
+    };
+  }
+
+  const remainingMinor = Math.max(0, targetMinor - currentMinor);
+  const remainingAmount = fromMinorUnits(remainingMinor, currency);
+
+  let baselineMonthlyMinor: number | null = null;
+  let baselineMonthlyContribution: number | null = null;
+  let baselineMonthsToComplete: number | null = null;
+
+  if (
+    options.baselineMonthlyContribution !== undefined &&
+    options.baselineMonthlyContribution !== null &&
+    Number.isFinite(options.baselineMonthlyContribution) &&
+    options.baselineMonthlyContribution > 0
+  ) {
+    try {
+      const bm = toMinorUnits(options.baselineMonthlyContribution, currency);
+      if (Number.isSafeInteger(bm) && bm > 0) {
+        baselineMonthlyMinor = bm;
+        baselineMonthlyContribution = fromMinorUnits(bm, currency);
+        if (remainingMinor > 0) {
+          const bMonths = Math.ceil(remainingMinor / bm);
+          baselineMonthsToComplete = bMonths <= MAX_SIMULATION_MONTHS ? bMonths : null;
+        } else {
+          baselineMonthsToComplete = 0;
+        }
+      }
+    } catch {
+      baselineMonthlyMinor = null;
+      baselineMonthlyContribution = null;
+      baselineMonthsToComplete = null;
+    }
+  }
+
+  if (targetMinor > 0 && currentMinor >= targetMinor) {
+    return {
+      status: 'already_achieved',
+      isEstimate: true,
+      remainingAmount: 0,
+      hypotheticalMonthlyContribution: fromMinorUnits(monthlyMinor, currency),
+      baselineMonthlyContribution,
+      estimatedMonthsToComplete: 0,
+      baselineMonthsToComplete: baselineMonthlyMinor !== null ? 0 : null,
+      monthDeltaVsBaseline: baselineMonthlyMinor !== null ? 0 : null,
+      disclosure,
+    };
+  }
+
+  if (monthlyMinor === 0 || remainingMinor === 0) {
+    return {
+      status: remainingMinor === 0 ? 'already_achieved' : 'zero_contribution',
+      isEstimate: true,
+      remainingAmount,
+      hypotheticalMonthlyContribution: fromMinorUnits(monthlyMinor, currency),
+      baselineMonthlyContribution,
+      estimatedMonthsToComplete: remainingMinor === 0 ? 0 : null,
+      baselineMonthsToComplete,
+      monthDeltaVsBaseline: null,
+      disclosure,
+    };
+  }
+
+  const rawMonths = Math.ceil(remainingMinor / monthlyMinor);
+  if (!Number.isFinite(rawMonths) || rawMonths > MAX_SIMULATION_MONTHS) {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      remainingAmount,
+      hypotheticalMonthlyContribution: fromMinorUnits(monthlyMinor, currency),
+      baselineMonthlyContribution,
+      estimatedMonthsToComplete: null,
+      baselineMonthsToComplete,
+      monthDeltaVsBaseline: null,
+      disclosure,
+    };
+  }
+
+  const monthDeltaVsBaseline =
+    baselineMonthsToComplete !== null ? rawMonths - baselineMonthsToComplete : null;
+
+  return {
+    status: 'projected',
+    isEstimate: true,
+    remainingAmount,
+    hypotheticalMonthlyContribution: fromMinorUnits(monthlyMinor, currency),
+    baselineMonthlyContribution,
+    estimatedMonthsToComplete: rawMonths,
+    baselineMonthsToComplete,
+    monthDeltaVsBaseline,
+    disclosure,
+  };
+}
+
+/**
+ * Parses user-entered currency input cleanly for What If? simulations.
+ * Supports comma-separated values (e.g. "1,500.50"); rejects scientific
+ * notation, negative values, empty strings, and non-finite numbers.
+ */
+export function parseCurrencyInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(/,/g, '');
+  if (!cleaned) return null;
+  if (!/^\d+(\.\d+)?$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+export type BudgetSimulationStatus =
+  | 'projected'
+  | 'zero_budget'
+  | 'invalid_input'
+  | 'overflow';
+
+export interface CategoryBudgetSimulationResult {
+  status: BudgetSimulationStatus;
+  isEstimate: true;
+  doesChangeAvailableCash: false;
+  currentLimit: number;
+  hypotheticalLimit: number;
+  limitDelta: number;
+  spent: number;
+  currentRemaining: number;
+  hypotheticalRemaining: number;
+  utilizationPct: number | null;
+  overallBudgetLimit: number | null;
+  disclosure: string;
+}
+
+/**
+ * Deterministic category-budget What If? simulator using integer minor-unit arithmetic.
+ * Does NOT mutate persisted budgets, change the overall budget, or create available cash.
+ */
+export function simulateCategoryBudget(input: {
+  currentLimit: number;
+  hypotheticalLimit: number;
+  spent: number;
+  currency?: CurrencyCode;
+  overallBudgetLimit?: number | null;
+}): CategoryBudgetSimulationResult {
+  const currency = input.currency ?? 'INR';
+  const disclosure =
+    'Estimate only · Changing a category budget does not change your overall budget or create additional available cash.';
+
+  if (
+    !Number.isFinite(input.currentLimit) ||
+    !Number.isFinite(input.hypotheticalLimit) ||
+    !Number.isFinite(input.spent) ||
+    input.currentLimit < 0 ||
+    input.hypotheticalLimit < 0 ||
+    input.spent < 0
+  ) {
+    return {
+      status: 'invalid_input',
+      isEstimate: true,
+      doesChangeAvailableCash: false,
+      currentLimit: 0,
+      hypotheticalLimit: 0,
+      limitDelta: 0,
+      spent: 0,
+      currentRemaining: 0,
+      hypotheticalRemaining: 0,
+      utilizationPct: null,
+      overallBudgetLimit: input.overallBudgetLimit ?? null,
+      disclosure,
+    };
+  }
+
+  let currentMinor: number;
+  let hypoMinor: number;
+  let spentMinor: number;
+  try {
+    currentMinor = toMinorUnits(input.currentLimit, currency);
+    hypoMinor = toMinorUnits(input.hypotheticalLimit, currency);
+    spentMinor = toMinorUnits(input.spent, currency);
+  } catch {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      doesChangeAvailableCash: false,
+      currentLimit: 0,
+      hypotheticalLimit: 0,
+      limitDelta: 0,
+      spent: 0,
+      currentRemaining: 0,
+      hypotheticalRemaining: 0,
+      utilizationPct: null,
+      overallBudgetLimit: input.overallBudgetLimit ?? null,
+      disclosure,
+    };
+  }
+
+  if (
+    !Number.isSafeInteger(currentMinor) ||
+    !Number.isSafeInteger(hypoMinor) ||
+    !Number.isSafeInteger(spentMinor)
+  ) {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      doesChangeAvailableCash: false,
+      currentLimit: 0,
+      hypotheticalLimit: 0,
+      limitDelta: 0,
+      spent: 0,
+      currentRemaining: 0,
+      hypotheticalRemaining: 0,
+      utilizationPct: null,
+      overallBudgetLimit: input.overallBudgetLimit ?? null,
+      disclosure,
+    };
+  }
+
+  const limitDeltaMinor = hypoMinor - currentMinor;
+  const currentRemainingMinor = currentMinor - spentMinor;
+  const hypoRemainingMinor = hypoMinor - spentMinor;
+
+  return {
+    status: hypoMinor === 0 ? 'zero_budget' : 'projected',
+    isEstimate: true,
+    doesChangeAvailableCash: false,
+    currentLimit: fromMinorUnits(currentMinor, currency),
+    hypotheticalLimit: fromMinorUnits(hypoMinor, currency),
+    limitDelta: fromMinorUnits(limitDeltaMinor, currency),
+    spent: fromMinorUnits(spentMinor, currency),
+    currentRemaining: fromMinorUnits(currentRemainingMinor, currency),
+    hypotheticalRemaining: fromMinorUnits(hypoRemainingMinor, currency),
+    utilizationPct: hypoMinor > 0 ? percentageOfMinor(spentMinor, hypoMinor) : null,
+    overallBudgetLimit: input.overallBudgetLimit ?? null,
+    disclosure,
+  };
+}
+
+export type CashFlowSimulationStatus =
+  | 'projected'
+  | 'insufficient_baseline'
+  | 'invalid_input'
+  | 'overflow';
+
+export interface MonthlyCashFlowProjectionRow {
+  month: number;
+  openingCash: number;
+  income: number;
+  expenses: number;
+  savings: number;
+  oneTimeAdjustment: number;
+  netCashMovement: number;
+  closingCash: number;
+  isShortfall: boolean;
+}
+
+export interface MonthlyCashFlowSimulationResult {
+  status: CashFlowSimulationStatus;
+  isEstimate: true;
+  hasProjectedShortfall: boolean;
+  firstShortfallMonth: number | null;
+  months: MonthlyCashFlowProjectionRow[];
+  disclosure: string;
+}
+
+const MAX_CASHFLOW_MONTHS = 24;
+
+/**
+ * Deterministic month-by-month projected liquid cash-flow simulator.
+ * Opening cash is an as-of balance; historical transactions are NOT re-applied.
+ * Savings contributions reduce projected liquid cash without being counted as
+ * consumption expenses. Never mutates persisted state.
+ */
+export function simulateMonthlyCashFlow(input: {
+  openingCash: number | null | undefined;
+  monthlyIncome: number | null | undefined;
+  monthlyExpenses: number | null | undefined;
+  monthlySavings?: number;
+  months: number;
+  currency?: CurrencyCode;
+  oneTimeExpense?: { month: number; amount: number } | null;
+  incomeOverride?: { amount: number; durationMonths: number } | null;
+  expenseDelta?: number;
+  savingsDelta?: number;
+}): MonthlyCashFlowSimulationResult {
+  const currency = input.currency ?? 'INR';
+  const disclosure =
+    'Projected scenario estimate · Assumes steady monthly cashflow · Opening balance already reflects past transactions · Exact daily payment timing is not modeled · Not a guarantee.';
+
+  if (
+    input.openingCash === null ||
+    input.openingCash === undefined ||
+    input.monthlyIncome === null ||
+    input.monthlyIncome === undefined ||
+    input.monthlyExpenses === null ||
+    input.monthlyExpenses === undefined
+  ) {
+    return {
+      status: 'insufficient_baseline',
+      isEstimate: true,
+      hasProjectedShortfall: false,
+      firstShortfallMonth: null,
+      months: [],
+      disclosure,
+    };
+  }
+
+  const savingsBase = input.monthlySavings ?? 0;
+  const expenseDelta = input.expenseDelta ?? 0;
+  const savingsDelta = input.savingsDelta ?? 0;
+
+  if (
+    !Number.isInteger(input.months) ||
+    input.months < 1 ||
+    input.months > MAX_CASHFLOW_MONTHS ||
+    !Number.isFinite(input.openingCash) ||
+    !Number.isFinite(input.monthlyIncome) ||
+    !Number.isFinite(input.monthlyExpenses) ||
+    !Number.isFinite(savingsBase) ||
+    !Number.isFinite(expenseDelta) ||
+    !Number.isFinite(savingsDelta) ||
+    input.monthlyIncome < 0 ||
+    input.monthlyExpenses < 0 ||
+    savingsBase < 0
+  ) {
+    return {
+      status: 'invalid_input',
+      isEstimate: true,
+      hasProjectedShortfall: false,
+      firstShortfallMonth: null,
+      months: [],
+      disclosure,
+    };
+  }
+
+  if (
+    input.oneTimeExpense &&
+    (!Number.isInteger(input.oneTimeExpense.month) ||
+      input.oneTimeExpense.month < 1 ||
+      input.oneTimeExpense.month > input.months ||
+      !Number.isFinite(input.oneTimeExpense.amount) ||
+      input.oneTimeExpense.amount < 0)
+  ) {
+    return {
+      status: 'invalid_input',
+      isEstimate: true,
+      hasProjectedShortfall: false,
+      firstShortfallMonth: null,
+      months: [],
+      disclosure,
+    };
+  }
+
+  if (
+    input.incomeOverride &&
+    (!Number.isInteger(input.incomeOverride.durationMonths) ||
+      input.incomeOverride.durationMonths < 1 ||
+      input.incomeOverride.durationMonths > input.months ||
+      !Number.isFinite(input.incomeOverride.amount) ||
+      input.incomeOverride.amount < 0)
+  ) {
+    return {
+      status: 'invalid_input',
+      isEstimate: true,
+      hasProjectedShortfall: false,
+      firstShortfallMonth: null,
+      months: [],
+      disclosure,
+    };
+  }
+
+  let runningMinor: number;
+  let baseIncomeMinor: number;
+  let baseExpensesMinor: number;
+  let baseSavingsMinor: number;
+  let expenseDeltaMinor: number;
+  let savingsDeltaMinor: number;
+  let oneTimeMinor = 0;
+  let overrideIncomeMinor = 0;
+
+  try {
+    runningMinor = toMinorUnits(input.openingCash, currency);
+    baseIncomeMinor = toMinorUnits(input.monthlyIncome, currency);
+    baseExpensesMinor = toMinorUnits(input.monthlyExpenses, currency);
+    baseSavingsMinor = toMinorUnits(savingsBase, currency);
+    expenseDeltaMinor = toMinorUnits(expenseDelta, currency);
+    savingsDeltaMinor = toMinorUnits(savingsDelta, currency);
+    if (input.oneTimeExpense) {
+      oneTimeMinor = toMinorUnits(input.oneTimeExpense.amount, currency);
+    }
+    if (input.incomeOverride) {
+      overrideIncomeMinor = toMinorUnits(input.incomeOverride.amount, currency);
+    }
+  } catch {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      hasProjectedShortfall: false,
+      firstShortfallMonth: null,
+      months: [],
+      disclosure,
+    };
+  }
+
+  const allValues = [
+    runningMinor,
+    baseIncomeMinor,
+    baseExpensesMinor,
+    baseSavingsMinor,
+    expenseDeltaMinor,
+    savingsDeltaMinor,
+    oneTimeMinor,
+    overrideIncomeMinor,
+  ];
+  if (allValues.some((v) => !Number.isSafeInteger(v))) {
+    return {
+      status: 'overflow',
+      isEstimate: true,
+      hasProjectedShortfall: false,
+      firstShortfallMonth: null,
+      months: [],
+      disclosure,
+    };
+  }
+
+  const rows: MonthlyCashFlowProjectionRow[] = [];
+  let firstShortfallMonth: number | null = null;
+
+  for (let m = 1; m <= input.months; m += 1) {
+    const monthIncomeMinor =
+      input.incomeOverride && m <= input.incomeOverride.durationMonths
+        ? overrideIncomeMinor
+        : baseIncomeMinor;
+    const monthExpensesMinor = Math.max(0, baseExpensesMinor + expenseDeltaMinor);
+    const monthSavingsMinor = Math.max(0, baseSavingsMinor + savingsDeltaMinor);
+    const monthOneTimeMinor =
+      input.oneTimeExpense && input.oneTimeExpense.month === m ? oneTimeMinor : 0;
+
+    const netMinor =
+      monthIncomeMinor - monthExpensesMinor - monthSavingsMinor - monthOneTimeMinor;
+    const closingMinor = runningMinor + netMinor;
+
+    if (!Number.isSafeInteger(netMinor) || !Number.isSafeInteger(closingMinor)) {
+      return {
+        status: 'overflow',
+        isEstimate: true,
+        hasProjectedShortfall: false,
+        firstShortfallMonth: null,
+        months: [],
+        disclosure,
+      };
+    }
+
+    const isShortfall = closingMinor < 0;
+    if (isShortfall && firstShortfallMonth === null) {
+      firstShortfallMonth = m;
+    }
+
+    rows.push({
+      month: m,
+      openingCash: fromMinorUnits(runningMinor, currency),
+      income: fromMinorUnits(monthIncomeMinor, currency),
+      expenses: fromMinorUnits(monthExpensesMinor, currency),
+      savings: fromMinorUnits(monthSavingsMinor, currency),
+      oneTimeAdjustment: fromMinorUnits(monthOneTimeMinor, currency),
+      netCashMovement: fromMinorUnits(netMinor, currency),
+      closingCash: fromMinorUnits(closingMinor, currency),
+      isShortfall,
+    });
+
+    runningMinor = closingMinor;
+  }
+
+  return {
+    status: 'projected',
+    isEstimate: true,
+    hasProjectedShortfall: firstShortfallMonth !== null,
+    firstShortfallMonth,
+    months: rows,
+    disclosure,
+  };
+}
+
 export function generatePersonalizedInsights(
   input: FinanceSnapshotInput,
 ): FinancialInsight[] {

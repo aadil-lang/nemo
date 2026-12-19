@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildHomeCompanionAccessibilityLabel,
+  getNemoHeroBubbleCopy,
   getNemoStateMotionSpec,
+  selectPlanCoachingStrip,
   resolveNemoStateForEvent,
   selectChatNemoState,
   selectDashboardNemoState,
@@ -116,6 +119,52 @@ test('screen state selectors prioritize active safety, recording, and milestone 
     }),
     'idle',
   );
+});
+
+test('getNemoHeroBubbleCopy maps every NemoState accurately with calm fallback copy', () => {
+  assert.equal(getNemoHeroBubbleCopy('idle'), 'Your money. Understood.');
+  assert.equal(getNemoHeroBubbleCopy('listening'), 'Listening to your voice note...');
+  assert.equal(getNemoHeroBubbleCopy('thinking'), 'Thinking through your financial picture...');
+  assert.equal(getNemoHeroBubbleCopy('happy'), 'Everything is up to date. Ready for what is next.');
+  assert.equal(
+    getNemoHeroBubbleCopy('concerned'),
+    'A few items need a closer look. Ask me to walk through them.',
+  );
+  assert.equal(
+    getNemoHeroBubbleCopy('celebrating'),
+    'Nice milestone reached. Keep building momentum at your pace.',
+  );
+});
+
+test('buildHomeCompanionAccessibilityLabel includes contextual message and navigation purpose', () => {
+  assert.equal(buildHomeCompanionAccessibilityLabel(), 'Open Nemo companion');
+  assert.equal(buildHomeCompanionAccessibilityLabel('   '), 'Open Nemo companion');
+  assert.equal(
+    buildHomeCompanionAccessibilityLabel('You are within budget this week.'),
+    'Nemo: You are within budget this week. Tap to open Nemo.',
+  );
+});
+
+test('selectPlanCoachingStrip stays hidden when idle and prioritizes over-budget over milestone', () => {
+  assert.equal(
+    selectPlanCoachingStrip({ celebrationMsg: null, overBudgetCategories: [] }),
+    null,
+  );
+  const milestone = selectPlanCoachingStrip({
+    celebrationMsg: 'Emergency Fund reached 50%!',
+    overBudgetCategories: [],
+  });
+  assert.equal(milestone?.state, 'celebrating');
+  assert.equal(milestone?.message, 'Emergency Fund reached 50%!');
+  assert.equal(milestone?.prompt, undefined);
+
+  const warning = selectPlanCoachingStrip({
+    celebrationMsg: 'Emergency Fund reached 50%!',
+    overBudgetCategories: ['Food & Dining', 'Shopping'],
+  });
+  assert.equal(warning?.state, 'concerned');
+  assert.ok((warning?.message ?? '').includes('Food & Dining'));
+  assert.ok((warning?.prompt ?? '').includes('Food & Dining'));
 });
 
 test('getNemoStateMotionSpec configures all 6 states and stops continuous loops under reducedMotion', () => {

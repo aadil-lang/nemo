@@ -229,3 +229,64 @@ export function getNemoStateMotionSpec(
       };
   }
 }
+
+export function getNemoHeroBubbleCopy(state: NemoState): string {
+  switch (state) {
+    case 'listening':
+      return 'Listening to your voice note...';
+    case 'thinking':
+      return 'Thinking through your financial picture...';
+    case 'happy':
+      return 'Everything is up to date. Ready for what is next.';
+    case 'concerned':
+      return 'A few items need a closer look. Ask me to walk through them.';
+    case 'celebrating':
+      return 'Nice milestone reached. Keep building momentum at your pace.';
+    case 'idle':
+    default:
+      return 'Your money. Understood.';
+  }
+}
+
+export function buildHomeCompanionAccessibilityLabel(message?: string): string {
+  const trimmed = message?.trim().replace(/[.]+$/, '');
+  if (!trimmed) {
+    return 'Open Nemo companion';
+  }
+  return `Nemo: ${trimmed}. Tap to open Nemo.`;
+}
+
+export interface PlanCoachingStrip {
+  state: NemoState;
+  title: string;
+  message: string;
+  prompt?: string;
+}
+
+export function selectPlanCoachingStrip(input: {
+  celebrationMsg: string | null;
+  overBudgetCategories: string[];
+}): PlanCoachingStrip | null {
+  if (input.overBudgetCategories.length > 0) {
+    const primary = input.overBudgetCategories[0];
+    const extraCount = input.overBudgetCategories.length - 1;
+    const message =
+      extraCount > 0
+        ? `${primary} and ${extraCount} other ${extraCount === 1 ? 'budget is' : 'budgets are'} over limit. Tap to ask Nemo to review.`
+        : `${primary} is over limit this period. Tap to ask Nemo to review.`;
+    return {
+      state: 'concerned',
+      title: 'Budget needs attention',
+      message,
+      prompt: `Help me understand my ${primary} budget spending this period.`,
+    };
+  }
+  if (input.celebrationMsg) {
+    return {
+      state: 'celebrating',
+      title: 'Milestone reached',
+      message: input.celebrationMsg,
+    };
+  }
+  return null;
+}

@@ -738,7 +738,7 @@ export function NemoScreen() {
                             ? 'elevated'
                             : 'amber'
                       }
-                      style={{ marginTop: 10, padding: 12, gap: 8 }}
+                      style={{ marginTop: 10, padding: 12, gap: 8, overflow: 'hidden' }}
                     >
                       <Text style={theme.typography.label}>
                         {msg.proposal.status === 'pending_confirmation'
@@ -755,12 +755,33 @@ export function NemoScreen() {
                       <Text style={theme.typography.bodyMedium}>{msg.proposal.summary}</Text>
                       <View style={[styles.proposalDetails, { borderTopColor: theme.colors.border }]}>
                         <Text style={theme.typography.caption}>{presentation.operationLabel}</Text>
-                        {presentation.details.map((detail) => (
-                          <View key={detail.label} style={styles.proposalDetailRow}>
-                            <Text style={theme.typography.caption}>{detail.label}</Text>
-                            <Text style={[theme.typography.bodyMedium, theme.typography.numeric]}>{detail.value}</Text>
-                          </View>
-                        ))}
+                        {presentation.details.map((detail) => {
+                          const isLongValue = detail.value.length > 20;
+                          return (
+                            <View
+                              key={detail.label}
+                              style={[
+                                styles.proposalDetailRow,
+                                isLongValue ? { flexDirection: 'column', gap: 2 } : null,
+                              ]}
+                            >
+                              <Text style={[theme.typography.caption, { flexShrink: 0 }]}>{detail.label}</Text>
+                              <Text
+                                numberOfLines={isLongValue ? 2 : undefined}
+                                ellipsizeMode="middle"
+                                style={[
+                                  isLongValue ? theme.typography.caption : theme.typography.bodyMedium,
+                                  theme.typography.numeric,
+                                  isLongValue
+                                    ? { width: '100%' }
+                                    : { flex: 1, flexShrink: 1, textAlign: 'right' },
+                                ]}
+                              >
+                                {detail.value}
+                              </Text>
+                            </View>
+                          );
+                        })}
                         {presentation.omittedFields.length > 0 ? (
                           <Text style={theme.typography.caption}>Not provided: {presentation.omittedFields.join(', ')}.</Text>
                         ) : null}

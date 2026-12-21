@@ -327,8 +327,8 @@ export function HomeScreen({
                 : 'default'
           }
         >
-          <View style={styles.cardTopRow}>
-            <Text style={theme.typography.h3}>{homePresentation.attention.title}</Text>
+          <View style={[styles.cardTopRow, { alignItems: 'flex-start', gap: 8 }]}>
+            <Text style={[theme.typography.h3, { flex: 1, flexShrink: 1 }]}>{homePresentation.attention.title}</Text>
             <ProvenanceBadge provenance={homePresentation.attention.provenance} />
           </View>
           <Text style={[theme.typography.body, { marginTop: 6 }]}>

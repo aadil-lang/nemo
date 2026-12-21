@@ -10,7 +10,7 @@ services:
       - key: NODE_ENV
         value: production
       - key: NEMO_ONBOARDING_PROVIDER
-        value: gemini
+        value: groq
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY
